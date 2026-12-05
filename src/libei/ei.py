@@ -1081,6 +1081,10 @@ class Context(CObject):
         """
         super().__init__(pointer, _adopt=_adopt)
         self._name: str | None = None
+        # Whether set_fd()/set_socket() has run -- attempted, not
+        # succeeded; see _refuse_a_second_backend() for why those are the
+        # same thing here.
+        self._backend_configured = False
         _capi.libei.log_set_handler(self, _log_handler)
         _capi.libei.log_set_priority(self, _LogPriority.DEBUG)
 
@@ -1145,20 +1149,53 @@ class Context(CObject):
         """The context's current time, in microseconds."""
         return _capi.libei.now(self)
 
+    def _refuse_a_second_backend(self) -> None:
+        """Raise for a transport setup on a context that already had one.
+
+        Letting the call through instead is not an error return: both
+        ``ei_setup_backend_fd()`` and ``ei_setup_backend_socket()`` open
+        on ``assert(!ei->backend)``, which aborts the whole process
+        (measured: SIGABRT on 1.6.0). And each installs its backend
+        object *before* anything that can fail, so a context whose setup
+        failed is just as spent as one whose setup succeeded -- which is
+        why the flag this reads records the attempt, not the outcome.
+        """
+        if self._backend_configured:
+            raise RuntimeError(
+                f"this {type(self).__name__} already has a transport, and a "
+                "failed setup attempt also counts -- libei's setup functions "
+                "abort the process on a second call rather than returning an "
+                "error; create a new context instead"
+            )
+
     def set_fd(self: _ContextT, fd: IO[bytes] | int) -> _ContextT:
         """Use an already-connected socket as the transport.
 
-        libei takes ownership of a raw int fd and closes it itself; a file
-        object is duplicated first, so the caller's own object stays valid.
+        libei takes ownership of a raw int fd and closes it itself --
+        whether setup succeeds or fails; a file object is duplicated
+        first, so the caller's own object stays valid.
+
+        Once per context, counting :meth:`set_socket` and counting failed
+        attempts: a second call raises ``RuntimeError`` here rather than
+        reaching C, where it is an assertion failure that aborts the
+        process. The refused fd is untouched and stays the caller's.
         """
+        self._refuse_a_second_backend()
         # ei_setup_backend_fd() takes ownership of the fd and will close it
-        # itself. A raw int is assumed to already be one the caller is
-        # handing off (matching what eis.Eis.add_client()/oeffis.eis_fd
+        # itself -- on its failure path too: the fd goes straight into a
+        # source whose destroy closes it, and failing drops that source
+        # (libei-fd.c -> ei_set_socket() -> source_unref(), read on 1.6.0).
+        # So no close here on error, which would double-close a possibly
+        # reused number. A raw int is assumed to already be one the caller
+        # is handing off (matching what eis.Eis.add_client()/oeffis.eis_fd
         # return); a file object still thinks it owns its own fd and would
         # close it again later -- possibly a *different*, since-reused fd
         # number by then -- so duplicate it rather than handing over the
         # original.
         raw_fd = fd if isinstance(fd, int) else os.dup(fd.fileno())
+        # Spent on the attempt: the C call installs its backend object
+        # before anything that can fail.
+        self._backend_configured = True
         err = _capi.libei.setup_backend_fd(self, raw_fd)
         if err < 0:
             raise Error(os.strerror(-err), -err)
@@ -1169,8 +1206,17 @@ class Context(CObject):
 
         ``None`` uses ``$LIBEI_SOCKET``; a relative path is resolved
         against ``$XDG_RUNTIME_DIR``.
+
+        Once per context, counting :meth:`set_fd` and counting failed
+        attempts -- see :meth:`set_fd`.
         """
         encoded = os.fspath(path).encode("utf-8") if path else None
+        self._refuse_a_second_backend()
+        # Spent on the attempt: the backend object is installed before any
+        # of the failure returns (no $LIBEI_SOCKET, no $XDG_RUNTIME_DIR, a
+        # failed connect), so even a context that never connected cannot
+        # try again.
+        self._backend_configured = True
         err = _capi.libei.setup_backend_socket(self, encoded)
         if err < 0:
             raise Error(os.strerror(-err), -err)

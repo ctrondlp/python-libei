@@ -7,6 +7,31 @@ All notable changes to python-libei are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-04
+
+### Fixed
+
+- **A second `set_fd()`/`set_socket()` no longer aborts the process.**
+  Found by this round's pointer-lifetime audit, probing whether a failed
+  transport setup leaks the fd the binding `dup()`s for a file object: the
+  probe never got that far, because libei's `ei_setup_backend_fd()` and
+  `ei_setup_backend_socket()` both open on `assert(!ei->backend)` — a
+  second setup on one context is not an error return but a SIGABRT of the
+  whole interpreter, reachable from pure Python through two public
+  methods. Worse, each installs its backend object *before* anything that
+  can fail, so a context whose setup merely *failed* (`set_socket()` with
+  no `$LIBEI_SOCKET`, a refused connect) is spent the same way, and a
+  retry aborts too. Both methods now refuse in Python — `RuntimeError`,
+  the same family as using a released object — keyed on "was a setup
+  attempted", not "did it succeed", and before the fd is touched, so a
+  refused fd stays the caller's. The regression tests are their own bite
+  check: without the guard they cannot fail, only kill the run. The
+  original leak question answered itself in the C source along the way:
+  the fd goes straight into a source whose destroy closes it, failure
+  path included, so libei owns a handed-off fd in every outcome and the
+  binding must *not* close it on error — that would double-close a
+  possibly reused number.
+
 ## [0.8.2] - 2026-11-13
 
 ### Added
