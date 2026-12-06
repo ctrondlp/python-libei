@@ -28,3 +28,8 @@ the [project README](../README.md).
 
 Working *on* the package rather than with it:
 [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+The desktop-automation vocabulary these pages share with pyguitest —
+injection vs capture, session types, portals, keymap safety — is defined
+once, in
+[pyguitest's glossary](https://github.com/ctrondlp/pyguitest/blob/main/docs/glossary.md).

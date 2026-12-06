@@ -71,7 +71,7 @@ two of them: `oeffis` or `portal` to get permission, then `ei` to inject.
 | **Inject input** into a desktop | `libei.ei` → `Sender` | The automation case. This is what the quick start below does |
 | **Consume input** from a compositor | `libei.ei` → `Receiver` | Compositor-side or input-capture code; same connection dance |
 | **Get permission**, simply | `libei.oeffis` | One call, pollable fd, no dependencies. The consent dialog appears on **every** run |
-| **Get permission**, and not be asked again | `libei.portal` | Same handshake over D-Bus directly, with `persist_mode` / `restore_token`. Needs PyGObject |
+| **Get permission once**, and reuse it across runs | `libei.portal` | Same handshake over D-Bus directly, with `persist_mode` / `restore_token` — the desktop can still revoke or re-prompt. Needs PyGObject |
 | **Capture the user's real input** | `libei.portal` → `InputCaptureSession` | The read direction, through the InputCapture portal: once the compositor decides to, the user's pointer and keyboard are diverted to you over EIS. Exclusive while active, so hold it briefly. Only its negotiation half has been run against a real desktop — see [verification](docs/developers/verification.md) |
 | **Be the server**, for tests or a compositor | `libei.eis` | Drives your client code with no real compositor and no consent dialog |
 
@@ -139,11 +139,18 @@ Beta (`0.8.3`), published on [PyPI](https://pypi.org/project/python-libei/)
 since `0.1.0`, and **the API is not frozen** — expect renames before 1.0.
 
 The injection path is exercised end to end against the real libraries by the
-integration tests, and is in use as the Wayland input backend of a separate
-GUI-automation project. Both portal paths can only ever be verified by hand,
+integration tests, and is in use as the Wayland input backend of
+[pyguitest](https://github.com/ctrondlp/pyguitest), a cross-platform
+GUI-automation library — its
+[input guide](https://github.com/ctrondlp/pyguitest/blob/main/docs/input.md)
+is where these bindings meet a full desktop API. Both portal paths can only
+ever be verified by hand,
 since they need a consent dialog nothing can drive automatically; both have
 been, most recently `libei.portal`'s InputCapture v2 negotiation against a
-real Fedora 45 / GNOME 51 session on 2026-10-04. Development is against libei
+real Fedora 45 / GNOME 51 session on 2026-10-04. All portal verification so
+far is Linux/GNOME: on FreeBSD the injection path has the full suite green,
+while the portal paths await a hand run against a desktop there.
+Development is against libei
 1.6.0; CI runs the suite against Ubuntu's 1.2.1, and a weekly `libei-floor`
 job builds 1.0.0 and 1.1.0 from source and runs the suite against each — so
 the declared floor is exercised on a real old build rather than asserted.

@@ -366,6 +366,67 @@ def test_each_pages_own_contents_resolves() -> None:
             )
 
 
+def _github_slugs(text: str) -> set[str]:
+    """Every anchor GitHub's own slugger mints for a page, byte-exact.
+
+    ``_slug`` above is deliberately forgiving so a test can ask "is there a
+    section for this". GitHub does neither of the things it forgives: a
+    heading naming ``--flag`` slugs to ``#--flag`` with both dashes kept, and
+    a repeated heading gets ``-1``, ``-2``, ... suffixes in document order.
+    A sibling repository shipped a contents entry that passed the forgiving
+    comparison and scrolled nowhere on the rendered page, which is the
+    failure this exists to catch. Explicit ``<a id>`` anchors count as
+    written.
+    """
+    slugs = set(re.findall(r"""<a\s+(?:id|name)=["']([^"']+)["']""", text))
+    in_code = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        match = re.match(r"^#{1,6} (.+)$", line)
+        if not match:
+            continue
+        heading = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", match.group(1).strip())
+        heading = heading.replace("`", "")
+        slug = re.sub(r"[^\w\- ]", "", heading.lower(), flags=re.ASCII)
+        slug = slug.replace(" ", "-")
+        candidate, n = slug, 0
+        while candidate in slugs:
+            n += 1
+            candidate = f"{slug}-{n}"
+        slugs.add(candidate)
+    return slugs
+
+
+def test_every_anchor_is_byte_exact_on_github() -> None:
+    # The failure the forgiving _slug forgives: a wrong-by-a-dash anchor, on
+    # an in-page link or on the fragment half of a cross-page one.
+    pages = _documentation_pages()
+    slugs_for = {page.resolve(): _github_slugs(page.read_text()) for page in pages}
+    seen = cross = 0
+    for page in pages:
+        for target in _INLINE_LINK.findall(page.read_text()):
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            path, _, fragment = target.partition("#")
+            if not fragment:
+                continue
+            destination = (page.parent / path).resolve() if path else page.resolve()
+            if destination not in slugs_for:
+                continue
+            seen += 1
+            cross += bool(path)
+            assert fragment.lower() in slugs_for[destination], (
+                f"{page.name} links to #{fragment}, which is not the anchor "
+                f"GitHub mints for any heading on {destination.name}"
+            )
+    assert seen > 10, f"only {seen} anchors were checked"
+    assert cross > 2, f"only {cross} cross-page fragments were checked"
+
+
 @pytest.mark.parametrize("page", ["README.md", "docs/developers/verification.md"])
 def test_status_pages_name_the_current_version(page: str) -> None:
     # Both state the version in prose, and nothing keeps them in step with
