@@ -47,7 +47,7 @@ with portal.RemoteDesktopSession.negotiate(
 **Save whatever comes back on every run, not just the first.** The portal is
 free to hand back a different token each time, and a caller that keeps only
 the original would eventually present a stale one. (On GNOME the same token
-comes back on each restore — that is one portal's behaviour, not a guarantee.)
+comes back on each restore — that is one portal's behavior, not a guarantee.)
 
 Passing `restore_token` *without* a `persist_mode` raises `ValueError`: the
 portal answers such a request with no token at all, so storing what came back
@@ -215,8 +215,9 @@ device.stop_emulating()
 
 A cancelled touch still reaches the other side as a `TOUCH_UP` event; what
 separates it from a normal release is `event.touch_up_event.is_cancel`. Both
-sides need version 2 or later of the `ei_touchscreen` interface, and against
-anything older `cancel()` is a noop.
+sides need version 2 or later of the `ei_touchscreen` interface; against
+anything older the call still ends the touch — it just arrives as a plain
+release rather than a cancel. (`cancel()` itself needs libei 1.4.)
 
 ## Reading input instead of sending it
 
@@ -239,7 +240,7 @@ zero-filled result libei would give for a mismatch:
 | `event_type` | Getter | You get |
 | --- | --- | --- |
 | `KEYBOARD_KEY` | `key_event` | `KeyEvent(key, is_press)` — a Linux `KEY_*` code |
-| `KEYBOARD_MODIFIERS` | `keyboard_xkb_modifiers` | `XkbModifiersEvent(depressed, latched, locked, group)`, the only getter not named after the class it unwraps |
+| `KEYBOARD_MODIFIERS` | `keyboard_xkb_modifiers` | `XkbModifiersEvent(depressed, latched, locked, group)` — a getter not named after the class it unwraps, like `pong` below |
 | `BUTTON_BUTTON` | `button_event` | `ButtonEvent(button, is_press)` — a Linux `BTN_*` code |
 | `POINTER_MOTION` | `pointer_event` | `PointerEvent(dx, dy)` |
 | `POINTER_MOTION_ABSOLUTE` | `pointer_absolute_event` | `PointerAbsoluteEvent(x, y)`, in the emitting device's `Region` space |

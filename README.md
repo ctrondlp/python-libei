@@ -142,10 +142,11 @@ The injection path is exercised end to end against the real libraries by the
 integration tests, and is in use as the Wayland input backend of a separate
 GUI-automation project. Both portal paths can only ever be verified by hand,
 since they need a consent dialog nothing can drive automatically; both have
-been, most recently `libei.portal` against a real GNOME Wayland session on
-2026-09-01. Development is against libei 1.6.0, and CI runs the suite against
-Ubuntu's 1.2.1 so the 1.0.0 floor is exercised on a real old build rather than
-asserted.
+been, most recently `libei.portal`'s InputCapture v2 negotiation against a
+real Fedora 45 / GNOME 51 session on 2026-10-04. Development is against libei
+1.6.0; CI runs the suite against Ubuntu's 1.2.1, and a weekly `libei-floor`
+job builds 1.0.0 and 1.1.0 from source and runs the suite against each — so
+the declared floor is exercised on a real old build rather than asserted.
 
 Exactly what was run, when, and against which versions:
 [docs/developers/verification.md](docs/developers/verification.md).
@@ -198,7 +199,8 @@ with the rest of the API, names may still change before 1.0.
   libraries, with no syscall the C library doesn't already abstract. The
   portal paths are the part likeliest to come up short off Linux, since
   they need an xdg-desktop-portal RemoteDesktop backend to talk to.
-- CPython 3.10 or newer (tested on 3.13)
+- CPython 3.10 or newer (CI covers 3.10–3.13; the suite has also been run on
+  3.15rc2)
 - The native `libei`, `libeis` and `liboeffis` libraries, which `pip` cannot
   supply. Which package provides them on your distribution — and what to do
   when the name does not match — is in [docs/install.md](docs/install.md).
@@ -214,8 +216,10 @@ with the rest of the API, names may still change before 1.0.
   45 and FreeBSD 15, where the injection path passes the full suite with
   nothing skipped. Every binding's name, argument types and return type, and
   every enum value, is also checked against the upstream headers of 1.0.0,
-  1.2.1, 1.4.0, 1.5.0 and 1.6.0 (`tests/test_abi.py`), which is the only
-  coverage 1.0.0, 1.4.0 and 1.5.0 have had.
+  1.2.1, 1.4.0, 1.5.0 and 1.6.0 (`tests/test_abi.py`). 1.0.0 and 1.1.0
+  additionally get the whole suite run against them from source by CI's
+  weekly `libei-floor` job; the header check is the only coverage 1.4.0 and
+  1.5.0 have had.
 
   Newer libei buys you more, per feature:
 
@@ -223,7 +227,7 @@ with the rest of the API, names may still change before 1.0.
   | --- | --- |
   | 1.1 | `Region.mapping_id`, `Device.region_at()` |
   | 1.4 | ping/pong round trips (`Context.new_ping()`), `Context.disconnect()`, touch cancellation (`Touch.cancel()`) |
-  | 1.5 | `eis.Client.pid` |
+  | 1.5 | `eis.Client.pid` (socket backend only) |
   | 1.6 | `Device.text_utf8()` / `text_keysym()` and TEXT events, `Seat.request_device()`, `Eis.set_flag()` |
 
   Nothing is resolved until it is called, so a build without one of these
