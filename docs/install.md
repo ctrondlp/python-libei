@@ -56,9 +56,10 @@ Arch that is `pacman -Ss libei`.
 ## 3. Checking what you have
 
 ```python
-from libei import ei, eis, oeffis
+from libei import ei, eis, oeffis, portal
 
 print(ei.is_available(), eis.is_available(), oeffis.is_available())
+print(portal.is_available())  # the `portal` extra: PyGObject and Gio
 ```
 
 `is_available()` reports whether the *library* loaded, which is not the same

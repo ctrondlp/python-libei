@@ -23,15 +23,16 @@ what the code does today.
 version CI pins is a *compatibility* bug in this binding — fix the binding,
 or guard on the capability rather than on the version, and never skip the
 test to make the run green; the older version is as real as the newer one,
-and reproducing it locally needs no box (see the extracted-debs recipe). And
+and reproducing it locally needs no box (see CONTRIBUTING.md's "Testing
+against an old libei"). And
 a fix must not rest on an unverified premise about what the C library does:
-check the behaviour — a `GError` that is or is not set, an fd list that is
+check the behavior — a `GError` that is or is not set, an fd list that is
 or is not empty — against the library itself before building a guard on top
 of your reading of it. A guard for a condition that never occurs is worse
 than none: it looks like the bug is handled.
 
 **Phrases to treat as alarms in your own output.** "Left open and
-characterised", "reported rather than changed", "recorded here rather than
+characterized", "reported rather than changed", "recorded here rather than
 fixed", "awaits a future round", "documented upstream", "out of scope for
 this change", "pre-existing, so not mine". When one appears, either fix the
 thing or ask.
@@ -76,6 +77,7 @@ here:
 
 ```sh
 ruff check src tests
+ruff format --check src tests
 python -m mypy
 python -m pytest -q -rs
 ```

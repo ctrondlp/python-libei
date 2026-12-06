@@ -93,15 +93,19 @@ By hand:
 ## Which libei versions this has met
 
 - Verified against **libei 1.6.0** on Fedora 44 / GNOME 50.4.
-- Verified against a locally built **1.2.1** — 130 passed, 4 skipped, the 1.4
-  and 1.6 features gating themselves out.
-- CI repeats the 1.2.1 run on Python 3.10–3.13, so the 1.0.0 core floor is
-  exercised on a real old build rather than asserted.
+- Verified against a locally built **1.2.1** — 130 passed, 4 skipped as of
+  that run, the 1.4 and 1.6 features gating themselves out.
+- CI repeats the 1.2.1 run on Python 3.10–3.13, and the weekly `libei-floor`
+  job builds 1.0.0 and 1.1.0 from source and runs the suite against each —
+  the declared floor executed rather than asserted.
 - Re-run 2026-09-30 against **1.6.0** on Fedora 45 (libei 1.6.0-3, under Python
   3.15rc2) and against Ubuntu 24.04's **1.2.1** in a container: the full suite
   passes on both, the 1.4 and 1.6 features gating themselves out on 1.2.1.
-- **1.0–1.1 and 1.3 have never been run against** -- and neither has 1.4 or 1.5
-  at runtime. What they have had is the header check below.
+- **1.0.0 and 1.1.0 are run against weekly** by CI's `libei-floor` job, which
+  builds each from source and runs the full suite — the version-gated tests
+  skipping there is the mechanism firing for real. **1.3 has never been run
+  against** -- and neither has 1.4 or 1.5 at runtime; what those have had is
+  the header check below.
 
 ### Checked against the headers
 

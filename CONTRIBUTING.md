@@ -53,9 +53,11 @@ one would hang to its timeout instead of skipping.
 CI runs the suite on Python 3.10–3.13 against Ubuntu's libei, which is 1.2.1 —
 deliberately older than the 1.6.0 used for development, so the 1.0.0 core
 floor and the version gates both get exercised on a real build rather than
-only on paper.
+only on paper. A weekly `libei-floor` job goes further, building 1.0.0 and
+1.1.0 from source and running the suite against each — the declared floor,
+executed rather than claimed — and `workflow_dispatch` triggers it on demand.
 
-To reproduce that locally, build an old libei and point the loader at it:
+To reproduce either locally, build an old libei and point the loader at it:
 
 ```sh
 git clone --depth 1 --branch 1.2.1 \
@@ -74,7 +76,7 @@ enums, but only when it can find the headers. Point `LIBEI_SOURCE_DIR` at an
 upstream checkout or release tarball (the directory holding `meson.build`):
 
 ```sh
-for v in 1.0.0 1.2.1 1.4.0 1.6.0; do
+for v in 1.0.0 1.2.1 1.4.0 1.5.0 1.6.0; do
   curl -sL https://gitlab.freedesktop.org/libinput/libei/-/archive/$v/libei-$v.tar.gz | tar xz
   LIBEI_SOURCE_DIR=$PWD/libei-$v pytest tests/test_abi.py -q
 done
@@ -92,7 +94,7 @@ and has not been verified, and against which libei versions, is in
 
 ## Releasing
 
-Versions are SemVer and live in four places. Each one is checked rather than
+Versions are SemVer and live in five places. Each one is checked rather than
 trusted, so a bump that misses one fails somewhere instead of shipping:
 
 - `pyproject.toml` — what pip and the built artifacts use.
