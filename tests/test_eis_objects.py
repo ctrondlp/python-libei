@@ -10,6 +10,7 @@ the client side.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
 
 import pytest
@@ -271,7 +272,7 @@ def test_device_start_emulating_default_sequence_increases_monotonically(
 
     # Only the climb is contractual; the counter is process-wide, so
     # absolute values depend on what else has run.
-    assert all(b > a for a, b in zip(sequences, sequences[1:], strict=False)), sequences
+    assert all(b > a for a, b in itertools.pairwise(sequences)), sequences
 
 
 def test_device_start_emulating_explicit_sequence_is_passed_through(
@@ -338,7 +339,7 @@ def test_event_accessor_rejects_the_wrong_event_type(
     event = eis.Event.wrap(0x1)
     assert event is not None
 
-    with pytest.raises(TypeError, match="pointer_event.*POINTER_MOTION.*KEYBOARD_KEY"):
+    with pytest.raises(TypeError, match=r"pointer_event.*POINTER_MOTION.*KEYBOARD_KEY"):
         _ = event.pointer_event
     assert not reached
 

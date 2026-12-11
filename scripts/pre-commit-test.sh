@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Run python-libei's check suite -- tests, ruff lint, ruff format, mypy -- and
-# report a pass/fail summary. Intended as the gate to clear before committing.
+# Run python-libei's check suite -- ruff lint, ruff format, mypy, the tests
+# under coverage, and the coverage floor -- and report a pass/fail summary.
+# Intended as the gate to clear before committing.
 #
 # The command list mirrors .github/workflows/ci.yml rather than inventing a
-# house style, so a green run here means what CI means: the four commands of
+# house style, so a green run here means what CI means: the commands of
 # CI's `test` job, in CI's order, over CI's paths. What is deliberately not
 # here are the parts of that job which describe the runner rather than the
 # tree -- `pip install -e '.[dev]'` and the apt packages -- so run this with
@@ -60,11 +61,16 @@ RUFF="${RUFF:-ruff}"
 # name|command. Run from the repository root, via eval, so the quoting here is
 # ordinary shell quoting. CI's `test` job, in CI's order. -rs so the summary
 # names every skip, which is the interesting part of a run on an older libei.
+# The tests run under coverage and the report gates on the floor declared in
+# pyproject's [tool.coverage.report]; the data file lands at the root
+# (.coverage, gitignored), which is also what `coverage report` reads --
+# so a `-k coverage` run without a fresh `-k tests` reports the prior run.
 CHECKS=(
     "ruff|$RUFF check src tests"
     "format|$RUFF format --check src tests"
     "mypy|$PYTHON -m mypy"
-    "tests|$PYTHON -m pytest -q -rs"
+    "tests|$PYTHON -m coverage run -m pytest -q -rs"
+    "coverage|$PYTHON -m coverage report"
 )
 
 # name|command|guard|needs -- only with --full. The guard answers "are the
@@ -135,6 +141,7 @@ command -v "$PYTHON" >/dev/null || missing+=("$PYTHON")
 command -v "$RUFF" >/dev/null || missing+=("$RUFF")
 "$PYTHON" -c 'import pytest' 2>/dev/null || missing+=("pytest (for $PYTHON)")
 "$PYTHON" -c 'import mypy' 2>/dev/null || missing+=("mypy (for $PYTHON)")
+"$PYTHON" -c 'import coverage' 2>/dev/null || missing+=("coverage (for $PYTHON)")
 if ((${#missing[@]})); then
     printf '%spre-commit-test.sh: not installed:%s %s\n' "$RED" "$RESET" "${missing[*]}" >&2
     echo "install with: pip install -e '.[dev]'" >&2
@@ -154,11 +161,16 @@ print(", ".join(m.__name__ + (" yes" if m.is_available() else " no")
 
 # --------------------------------------------------------------- full checks
 
+# Invoked indirectly -- named in FULL_CHECKS and called through "$guard" --
+# which shellcheck's reachability analysis cannot see.
+# shellcheck disable=SC2329
 needs_build() { "$PYTHON" -c 'import build, twine' 2>/dev/null; }
 
 # CI's build job, minus the artifact upload. Everything happens in a temporary
 # directory rather than in dist/, so a release artifact already sitting in the
 # tree is neither clobbered nor mistaken for this run's output.
+# Invoked indirectly, like needs_build above.
+# shellcheck disable=SC2329
 check_build() {
     local dist status=0
     dist="$(mktemp -d "${TMPDIR:-/tmp}/libei-build.XXXXXX")" || return 1

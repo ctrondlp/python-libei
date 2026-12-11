@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import itertools
 import os
 from ctypes import c_int
+from pathlib import Path
 
 import pytest
 
@@ -342,7 +344,7 @@ def test_device_start_emulating_default_sequence_increases_monotonically(
     device.start_emulating()
     device.start_emulating()
 
-    assert all(b > a for a, b in zip(sequences, sequences[1:], strict=False)), sequences
+    assert all(b > a for a, b in itertools.pairwise(sequences)), sequences
 
 
 def test_device_start_emulating_survives_wrapper_garbage_collection(
@@ -371,7 +373,7 @@ def test_device_start_emulating_survives_wrapper_garbage_collection(
     assert revived is not None
     revived.start_emulating()
 
-    assert all(b > a for a, b in zip(sequences, sequences[1:], strict=False)), sequences
+    assert all(b > a for a, b in itertools.pairwise(sequences)), sequences
 
 
 def test_device_start_emulating_explicit_sequence_is_passed_through(
@@ -520,6 +522,40 @@ def test_context_fd_is_not_memoized(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ctx.fd == 7  # after setup, the new value is visible
 
 
+def test_set_socket_detects_the_silent_connect_failure_of_old_libei(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # libei 1.0.x and 1.1.x return success from ei_setup_backend_socket()
+    # when connect() fails -- their xconnect() breaks out of its
+    # signal-blocking block and the `sockfd == -1` error test cannot see a
+    # failed connect on a valid fd (util-io.h on both tags; rewritten to
+    # return -errno in 1.2.0). What they cannot hide: the handshake write
+    # fails inside the same call, so the context comes back with
+    # DISCONNECT already queued. Measured against the real 1.1.0
+    # libraries; this fake supplies that measured shape because CI's own
+    # libei (1.2.1 and newer) can only produce it in the weekly floor
+    # builds, which is exactly where the gap went unnoticed.
+    monkeypatch.setattr(_capi.libei, "log_set_handler", lambda p, h: None)
+    monkeypatch.setattr(_capi.libei, "log_set_priority", lambda p, prio: None)
+    monkeypatch.setattr(_capi.libei, "setup_backend_socket", lambda p, s: 0)
+    monkeypatch.setattr(_capi.libei, "peek_event", lambda p: 0x2)
+    monkeypatch.setattr(
+        _capi.libei, "event_get_type", lambda p: int(ei.EventType.DISCONNECT)
+    )
+    unreffed: list[int] = []
+    monkeypatch.setattr(_capi.libei, "event_unref", unreffed.append)
+
+    ctx = ei.Context(0x1)
+    with pytest.raises(ei.Error, match="already disconnected"):
+        ctx.set_socket(Path("/nonexistent-libei-test") / "no-such-socket")
+    assert unreffed == [0x2], "the peeked event must be dropped, not held"
+    # The failed attempt still spends the context, exactly like a failure
+    # the C library did report -- the second-setup abort does not care why
+    # the first attempt failed.
+    with pytest.raises(RuntimeError, match="already has a transport"):
+        ctx.set_socket(None)
+
+
 # --- accessor type checking -------------------------------------------------
 
 
@@ -540,7 +576,7 @@ def test_event_accessor_rejects_the_wrong_event_type(
     event = ei.Event.wrap(0x1)
     assert event is not None
 
-    with pytest.raises(TypeError, match="key_event.*KEYBOARD_KEY.*POINTER_MOTION"):
+    with pytest.raises(TypeError, match=r"key_event.*KEYBOARD_KEY.*POINTER_MOTION"):
         _ = event.key_event
     assert not reached, "the C accessor must not be called for the wrong type"
 

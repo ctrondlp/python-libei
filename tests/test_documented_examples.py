@@ -84,8 +84,9 @@ def test_ei_module_docstring_example_runs() -> None:
         original_dispatch(self)
 
     ei.Context.dispatch = dispatch_and_step_server  # type: ignore[method-assign]
+    code = compile(source, "<ei module docstring>", "exec")
     try:
-        exec(compile(source, "<ei module docstring>", "exec"), namespace)
+        exec(code, namespace)  # noqa: S102 - running the documented example IS the test
     finally:
         ei.Context.dispatch = original_dispatch  # type: ignore[method-assign]
 

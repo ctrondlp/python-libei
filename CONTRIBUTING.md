@@ -18,7 +18,8 @@ pip install -e '.[dev]'
 ```
 
 That is the gate — `scripts/pre-commit-test.sh` — and the only list of
-commands worth keeping in your head: the four commands of CI's `test` job, in
+commands worth keeping in your head: the commands of CI's `test` job (ruff
+lint, ruff format, mypy, the tests under coverage, the coverage floor), in
 CI's order and over CI's paths, with a pass/fail summary and a non-zero exit
 when anything failed.
 

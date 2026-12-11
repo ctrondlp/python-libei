@@ -7,6 +7,55 @@ All notable changes to python-libei are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **`set_socket()` raises on libei 1.0.x/1.1.x when the connect fails,
+  instead of silently succeeding on a dead socket.** Found by the weekly
+  libei-floor job, red on both floor builds: those releases' `xconnect()`
+  breaks out of its signal-blocking block when `connect()` fails and
+  returns the still-unconnected socket fd — its `sockfd == -1` error test
+  cannot see a failed connect once the fd exists (`util-io.h` on both
+  tags; rewritten upstream to return `-errno` in 1.2.0). So
+  `ei_setup_backend_socket()` reported success for a nonexistent path,
+  this binding's documented "raises `Error` on failure" never fired, and
+  the failure surfaced only later, as a connection error during dispatch.
+  `set_socket()` now checks the consequence those releases cannot hide:
+  the handshake write inside the same C call fails on the unconnected
+  socket, so the context comes back with a `DISCONNECT` event already
+  queued — measured against the real 1.1.0 libraries, where it is queued
+  before `ei_setup_backend_socket()` returns. A context born disconnected
+  is a failed connect on any libei, so `set_socket()` peeks the event
+  queue (which leaves it untouched) and raises the promised `Error` when
+  the first event is `DISCONNECT`. A libei that reports the failure in its
+  return code never reaches the check. Reproduced and fixed against the
+  real 1.1.0 libraries; a regression test supplies that measured shape,
+  because the libei CI runs on every push can never produce it.
+
+### Added
+
+- **Stricter gates: a deprecation is an error, coverage has a floor, and
+  more of ruff watches the tree.** `filterwarnings = error::DeprecationWarning`
+  so a Python 3.15/3.16 removal is found here before a user's interpreter
+  finds it (the suite is clean with no ignores); CI's test job and the gate
+  script run the suite under `coverage` with a `fail_under` floor set two
+  points below the measured number; and ruff now gates blind excepts
+  (`BLE`), `exec`/`eval` and exception-swallowing loops (`S102`, `S110`,
+  `S112`, `S307`), and ruff's own `RUF` rules — with `RUF100` keeping every
+  `noqa` in the tree honest. The deliberate cases carry reasoned `noqa`s
+  (portal's probe-and-degrade imports, the documented-example runner's
+  `exec`); `RUF005`/`RUF022` are ignored with reasons, matching the same
+  judgment calls made in pyguitest-recorder.
+
+- **CI hardening around the publish path.** Every job now runs under a
+  top-level `permissions: contents: read` (publish alone widens itself to
+  the OIDC `id-token` it mints the PyPI credential with), checkouts no
+  longer persist the repo-scoped token in `.git/config`, the actions are
+  bumped off the Node-20 runtimes (`checkout` and `setup-python` to v7,
+  the artifact pair to upload v7/download v8 — v8 fails the publish on a
+  hash mismatch rather than carrying on), and a Dependabot config watches
+  the action tags weekly, which is what keeps deliberate version-tag pins
+  current instead of hash pins.
+
 ## [0.8.3] - 2026-12-04
 
 ### Fixed

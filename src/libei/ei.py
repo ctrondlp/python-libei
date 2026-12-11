@@ -1220,6 +1220,24 @@ class Context(CObject):
         err = _capi.libei.setup_backend_socket(self, encoded)
         if err < 0:
             raise Error(os.strerror(-err), -err)
+        # libei 1.0.x and 1.1.x report a failed connect() as success: their
+        # xconnect() breaks out of its signal-blocking block with the
+        # still-unconnected socket fd in hand and returns it as if it had
+        # connected (util-io.h on both tags; rewritten to return -errno in
+        # 1.2.0). What those releases cannot hide is the consequence: the
+        # handshake write inside the same C call fails on the unconnected
+        # socket, so the context comes back with DISCONNECT already queued
+        # -- measured against the real 1.1.0 libraries, where the
+        # disconnect is logged and queued before ei_setup_backend_socket()
+        # returns. A context born disconnected is a failed connect on any
+        # libei, so keep this method's promise and raise. Peeking leaves
+        # the queue untouched, and a libei that reports the failure itself
+        # never reaches this check.
+        if self.peek_event_type() == EventType.DISCONNECT:
+            raise Error(
+                "connecting to the EIS socket failed, which this libei "
+                "reports as success: the context arrived already disconnected"
+            )
         return self
 
     @property

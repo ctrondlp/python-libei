@@ -59,7 +59,7 @@ dependencies = []
 # still have to come from the distro -- PyPI's PyGObject wheel only supplies
 # the Python side. Not needed for libei.ei/libei.eis/libei.oeffis.
 portal = ["PyGObject>=3.42"]
-dev = ["pytest>=7", "ruff>=0.6", "mypy>=1.11"]
+dev = ["pytest>=7", "ruff>=0.6", "mypy>=1.11", "coverage>=7"]
 
 [project.urls]
 homepage = "https://github.com/ctrondlp/python-libei"
@@ -89,6 +89,12 @@ pythonpath = ["src"]
 markers = [
     "integration: requires the real libei/libeis/liboeffis shared libraries to be installed",
 ]
+# A deprecation is an error: this is how a Python 3.15/3.16 removal gets
+# found here, before a user's interpreter finds it. Clean with no ignores as
+# of 2026-12-10. If an ignore ever becomes unavoidable, keep it
+# module-scoped and dated, never a blanket ignore -- that would hide this
+# package's own future removals too.
+filterwarnings = ["error::DeprecationWarning"]
 
 [tool.ruff]
 line-length = 88
@@ -108,12 +114,21 @@ select = [
     "RET",      # return consistency
     "ARG",      # unused arguments
     "C901",     # cyclomatic complexity
+    "BLE",      # blind except -- the exact shape that swallows a real failure
+    "S102",     # exec
+    "S110",     # try-except-pass
+    "S112",     # try-except-continue
+    "S307",     # eval -- enabled so test_abi's one deliberate use carries a live noqa
+    "RUF",      # ruff's own rules; RUF100 keeps every noqa in the tree honest
 ]
 ignore = [
     "D203",    # incompatible with D211; keep no blank line before class docstring
     "D213",    # incompatible with D212; keep the summary on the first line
     "D401",    # properties read better as noun phrases than imperatives
     "D105",    # __enter__/__exit__ and friends document themselves
+    "RUF005",  # explicit concatenation reads better than the splat spelling
+    "RUF022",  # portal's __all__ is grouped (base exception before its
+               # subclasses, the sessions together); sorting would destroy that
 ]
 
 [tool.ruff.lint.mccabe]
@@ -134,6 +149,19 @@ convention = "pep257"
     "SIM117",                      # nested with-blocks read better in tests
     "D100", "D101", "D102", "D103", "D104", "D107",
 ]
+
+# What `coverage run -m pytest` measures: the package under src/, not the
+# test files. CI's test job and scripts/pre-commit-test.sh both run the
+# suite through this.
+[tool.coverage.run]
+source = ["src"]
+
+[tool.coverage.report]
+# A decay guard, not a target: measured two points above this on 2026-12-10,
+# on libei 1.6.0 and Ubuntu's 1.2.1 alike (the version-gated skips cost only
+# a few lines). Raise the floor when the number genuinely moves; never meet
+# it by excluding files.
+fail_under = 88
 
 [tool.mypy]
 python_version = "3.10"

@@ -172,6 +172,6 @@ def test_a_right_event_type_passes_the_guard(
                 assert "is only valid for" not in str(exc), (
                     f"{side}.Event.{accessor} refused its own type {type_name}"
                 )
-            except Exception:  # noqa: BLE001 - what the fake C values make of it
+            except Exception:  # noqa: BLE001, S110 - fake C values; only "reached C" matters
                 pass
             assert calls, f"{side}.Event.{accessor} never reached C for {type_name}"
