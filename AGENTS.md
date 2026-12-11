@@ -79,7 +79,8 @@ here:
 ruff check src tests
 ruff format --check src tests
 python -m mypy
-python -m pytest -q -rs
+python -m coverage run -m pytest -q -rs
+python -m coverage report
 ```
 
 Fix lint/format/type issues right the first time rather than looping

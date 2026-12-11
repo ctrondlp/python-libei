@@ -277,7 +277,7 @@ def _gio() -> tuple[Any, Any] | None:
 
         gi.require_version("Gio", "2.0")
         from gi.repository import Gio, GLib
-    except Exception:
+    except Exception:  # noqa: BLE001 - any failure here means "not installed"
         return None
     return Gio, GLib
 
@@ -429,7 +429,7 @@ def _returned_handle(reply: Any) -> str | None:
     """
     try:
         unpacked = reply.unpack()
-    except Exception:
+    except Exception:  # noqa: BLE001 - fall back to the derived path, never fail
         return None
     if isinstance(unpacked, tuple) and len(unpacked) == 1:
         handle = unpacked[0]

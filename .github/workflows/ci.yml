@@ -15,6 +15,12 @@ on:
     # week rather than during a release.
     - cron: "0 5 * * 1"
 
+# What every job gets unless it asks for more: reading the checkout and
+# nothing else. The publish job widens its own permissions to the OIDC
+# id-token it needs; no job here ever writes back to the repository.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -24,9 +30,13 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          # No job in this workflow pushes back, so don't leave the
+          # repo-scoped token sitting in .git/config for the job's lifetime.
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -65,7 +75,12 @@ jobs:
       - run: python -m mypy
       # -rs so the log names every skip: on an older libei the version-gated
       # tests skip, and which ones did is the interesting part of the run.
-      - run: python -m pytest -q -rs
+      # Run under coverage so the report below gates on the floor declared
+      # in pyproject's [tool.coverage.report] -- a decay guard, set two
+      # points under the measured number, which holds on this job's libei
+      # just as on a current one.
+      - run: python -m coverage run -m pytest -q -rs
+      - run: python -m coverage report
 
   # Importing must work with no native libraries present at all -- that is
   # the property the lazy loader exists to provide, and the one a consumer
@@ -73,8 +88,10 @@ jobs:
   import-without-libei:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # nothing here pushes back
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - run: pip install .
@@ -108,8 +125,10 @@ jobs:
       matrix:
         libei: ["1.0.0", "1.1.0"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # nothing here pushes back
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -168,8 +187,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # nothing here pushes back
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - run: pip install build twine
@@ -190,7 +211,12 @@ jobs:
         run: |
           set -eu
           tag="${GITHUB_REF_NAME#v}"
-          built=$(ls dist/*.tar.gz | sed -E 's|.*/python_libei-(.+)\.tar\.gz|\1|')
+          # The glob, not `ls | sed`: shellcheck's SC2012 is right that ls
+          # output is not for parsing, and a fresh `python -m build` leaves
+          # exactly one sdist here.
+          built=$(basename dist/*.tar.gz)
+          built="${built#python_libei-}"
+          built="${built%.tar.gz}"
           echo "tag=$tag packaged=$built"
           if [ "$tag" != "$built" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the packaged"
@@ -206,7 +232,7 @@ jobs:
 
       # Handed to the publish job below rather than rebuilt there, so what
       # reaches PyPI is byte-for-byte what twine just checked.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -233,7 +259,13 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      # v8 fails the job on a hash mismatch rather than carrying on, which
+      # is the behavior a publish path wants: the point of handing the
+      # artifact over instead of rebuilding it is that what reaches PyPI is
+      # what twine checked, and a silently corrupted download would defeat
+      # exactly that. Downloads by `name` are unaffected by v5's path
+      # change, which was about `artifact-ids`.
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
