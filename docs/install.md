@@ -67,6 +67,25 @@ question as whether the import worked — so an application can import this
 package, discover the libraries are missing, and fall back to another input
 backend without ever handling `ImportError`.
 
+Loaded is in turn not the same as usable. `ei.unusable_reason()` answers
+`None` when a `Sender` or `Receiver` can be created, and otherwise the
+sentence that creating one would raise — today only the libei 1.3.901/1.4.0
+teardown crash in
+[developers/verification.md](developers/verification.md#libei-13901-and-140-crash-on-a-teardown-before-the-handshake).
+A program choosing between input backends can ask rather than construct
+something and catch:
+
+```python
+reason = ei.unusable_reason()
+if reason is not None:
+    print(f"not using libei here: {reason}")
+```
+
+`ei.installed_version()` is the version that answer rests on, read out of the
+mapped library's file name because libei publishes no runtime version call.
+It is `None` where that cannot be read, which means *unknown* — neither old
+nor broken.
+
 ## 4. Which libei version
 
 1.0.0 is the floor, and newer buys specific features rather than a different
