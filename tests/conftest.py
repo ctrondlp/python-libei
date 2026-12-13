@@ -13,6 +13,8 @@ Tests are split into two tiers:
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from libei import ei as ei_mod
@@ -28,6 +30,32 @@ def pytest_configure(config: pytest.Config) -> None:
 requires_libei = pytest.mark.skipif(
     not (ei_mod.is_available() and eis_mod.is_available()),
     reason="libei.so.1 and/or libeis.so.1 not installed",
+)
+
+_affected_libei = ei_mod._teardown_crashes_before_handshake()
+_override_set = bool(os.environ.get(ei_mod._ALLOW_CRASHING_TEARDOWN_ENV))
+
+# Two markers, because the override changes what is possible but not what is
+# safe. Tests that complete a handshake before tearing anything down are
+# runnable by someone who has accepted the risk; tests that deliberately
+# never dispatch are the crash itself, and would take the run down with them.
+requires_usable_ei_context = pytest.mark.skipif(
+    _affected_libei and not _override_set,
+    reason=(
+        "libei 1.3.901/1.4.0 segfaults when a context is torn down before its "
+        f"handshake completes, so creating one is refused (set "
+        f"{ei_mod._ALLOW_CRASHING_TEARDOWN_ENV}=1 to run these anyway) -- see "
+        "docs/developers/verification.md"
+    ),
+)
+
+requires_a_safe_pre_handshake_teardown = pytest.mark.skipif(
+    _affected_libei,
+    reason=(
+        "these tear a context down before its handshake completes, which "
+        "segfaults on libei 1.3.901/1.4.0 -- not something the override can "
+        "make safe, only a libei 1.5.0 or newer"
+    ),
 )
 
 

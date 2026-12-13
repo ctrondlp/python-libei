@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import itertools
+import logging
 import os
 from ctypes import c_int
 from pathlib import Path
@@ -554,6 +555,80 @@ def test_set_socket_detects_the_silent_connect_failure_of_old_libei(
     # the first attempt failed.
     with pytest.raises(RuntimeError, match="already has a transport"):
         ctx.set_socket(None)
+
+
+# --- a libei whose pre-handshake teardown segfaults --------------------------
+
+
+def _pretend_libei_version(
+    monkeypatch: pytest.MonkeyPatch, version: tuple[int, int, int] | None
+) -> None:
+    """Answer installed_version() with ``version`` instead of reading maps."""
+    monkeypatch.setattr(_capi.libei.lib, "installed_version", lambda: version)
+
+
+@pytest.mark.parametrize("factory", ["Sender", "Receiver"])
+def test_a_libei_that_crashes_on_a_pre_handshake_teardown_creates_no_context(
+    monkeypatch: pytest.MonkeyPatch, factory: str
+) -> None:
+    # 1.3.901 (which reads as 1.4.0) and 1.4.0 segfault inside
+    # ei_disconnect() for a context whose handshake never completed, so the
+    # refusal has to come before the context exists -- a context that cannot
+    # be freed is worse than no context.
+    _pretend_libei_version(monkeypatch, (1, 4, 0))
+    # A developer who exported the override to get work done on an affected
+    # library would otherwise see this test fail for an unrelated reason:
+    # the guard would let the fake allocator through and `_new()` would
+    # raise ei.Error on its NULL instead of refusing.
+    monkeypatch.delenv(ei._ALLOW_CRASHING_TEARDOWN_ENV, raising=False)
+    created: list[object] = []
+    for name in ("new_sender", "new_receiver"):
+        monkeypatch.setattr(_capi.libei, name, lambda u, _n=name: created.append(_n))
+
+    with pytest.raises(RuntimeError, match=r"1\.5\.0") as raised:
+        getattr(ei, factory)._new()
+
+    assert ei._ALLOW_CRASHING_TEARDOWN_ENV in str(raised.value), (
+        "the refusal must name the way past it"
+    )
+    assert not created, "the C context must not be allocated before refusing"
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        (1, 0, 0),
+        (1, 2, 1),
+        (1, 3, 0),  # the last release before the crashing call landed
+        (1, 5, 0),  # where upstream widened the guard
+        (1, 6, 0),
+        None,  # unreadable: unknown is not evidence of broken
+    ],
+)
+def test_other_libei_versions_are_left_alone(
+    monkeypatch: pytest.MonkeyPatch, version: tuple[int, int, int] | None
+) -> None:
+    _pretend_libei_version(monkeypatch, version)
+    assert ei._teardown_crashes_before_handshake() is False
+    ei._refuse_a_crashing_libei()  # no exception
+
+
+def test_the_opt_in_lets_an_affected_libei_through_with_one_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # For a caller whose server always completes the handshake: the crash is
+    # real but not reachable in their shape, and they say so themselves.
+    _pretend_libei_version(monkeypatch, (1, 4, 0))
+    monkeypatch.setenv(ei._ALLOW_CRASHING_TEARDOWN_ENV, "1")
+    monkeypatch.setattr(ei, "_warned_about_crashing_teardown", False)
+
+    with caplog.at_level(logging.WARNING, logger="libei.ei"):
+        ei._refuse_a_crashing_libei()
+        ei._refuse_a_crashing_libei()
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1, "the warning is once per process, not per context"
+    assert ei._ALLOW_CRASHING_TEARDOWN_ENV in warnings[0].getMessage()
 
 
 # --- accessor type checking -------------------------------------------------

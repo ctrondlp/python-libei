@@ -28,11 +28,11 @@ from collections.abc import Callable
 
 import pytest
 
-from conftest import requires_libei
+from conftest import requires_libei, requires_usable_ei_context
 from libei import ei, eis
 from test_integration_extras import Pair
 
-pytestmark = [pytest.mark.integration, requires_libei]
+pytestmark = [pytest.mark.integration, requires_libei, requires_usable_ei_context]
 
 _SETTLE = 1.0
 """Seconds to keep pumping after the client is done, so a late event would show."""

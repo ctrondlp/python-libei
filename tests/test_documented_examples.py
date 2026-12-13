@@ -17,10 +17,10 @@ from pathlib import Path
 
 import pytest
 
-from conftest import requires_libei
+from conftest import requires_libei, requires_usable_ei_context
 from libei import ei, eis
 
-pytestmark = [pytest.mark.integration, requires_libei]
+pytestmark = [pytest.mark.integration, requires_libei, requires_usable_ei_context]
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 

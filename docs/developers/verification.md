@@ -1,6 +1,6 @@
 # What has actually been verified
 
-The package is beta (`0.8.3`) and the API is not frozen — expect renames
+The package is beta (`0.8.4`) and the API is not frozen — expect renames
 before 1.0. This page is what that qualifier covers, concretely: which paths
 have been driven against real libraries, which have only ever been driven
 against fakes, and which libei versions the whole thing has met.
@@ -101,11 +101,49 @@ By hand:
 - Re-run 2026-09-30 against **1.6.0** on Fedora 45 (libei 1.6.0-3, under Python
   3.15rc2) and against Ubuntu 24.04's **1.2.1** in a container: the full suite
   passes on both, the 1.4 and 1.6 features gating themselves out on 1.2.1.
-- **1.0.0 and 1.1.0 are run against weekly** by CI's `libei-floor` job, which
-  builds each from source and runs the full suite — the version-gated tests
-  skipping there is the mechanism firing for real. **1.3 has never been run
-  against** -- and neither has 1.4 or 1.5 at runtime; what those have had is
-  the header check below.
+- **1.0.0, 1.1.0, 1.3.901 and 1.4.0 are run against weekly** by CI's
+  `libei-floor` job, which builds each from source and runs the full suite —
+  the version-gated tests skipping there is the mechanism firing for real.
+  **1.5 has never been run against** at runtime; what it has had is the
+  header check below.
+- Run against Debian trixie's **1.3.901** on 2026-12-13 by extracting that
+  distribution's own `libei1`/`libeis1`/`liboeffis1` packages and pointing
+  `LD_LIBRARY_PATH` at them — the first time any 1.3 had been executed here,
+  and it segfaulted mid-suite. See the section below; the suite completes
+  there now, with the tests that need an ei context skipping because
+  creating one is refused.
+
+### libei 1.3.901 and 1.4.0 crash on a teardown before the handshake
+
+Measured 2026-12-13 against Debian trixie's 1.3.901, reduced to: create a
+context, set up its transport, and tear it down before the server's handshake
+message arrives. That segfaults.
+
+The cause is upstream and read in upstream's own source, not inferred from the
+crash. `ei_disconnect()` calls `ei_connection_request_disconnect()` and
+`ei_connection_remove_pending_callbacks()` for any state but
+`EI_STATE_NEW` — but `ei->connection` is created only when the server's
+handshake message is handled, so in `EI_STATE_BACKEND` (transport set up,
+nothing exchanged yet) it is still NULL, and
+`ei_connection_remove_pending_callbacks()` walks its list unguarded. The
+crashing call arrived in 1.3.901; upstream widened the guard to
+`state != EI_STATE_NEW && state != EI_STATE_BACKEND` in **1.5.0**. So 1.2.1 and
+older never had it, 1.5.0 and newer are fixed, and exactly 1.3.901 and 1.4.0
+crash.
+
+Three paths reach it, which is why this package refuses to create a context at
+all on those two releases rather than guarding the calls it makes itself:
+`Context.disconnect()`, the finalizer's `ei_unref()`, and libei's own error
+handling inside `ei_dispatch()` when the connection drops before the handshake
+completes — measured, and not something a binding can intercept.
+`PYTHON_LIBEI_ALLOW_PRE_HANDSHAKE_CRASH=1` lifts the refusal for a caller whose
+server always completes the handshake.
+
+The version is read from the mapped library's file name, since libei exports no
+runtime version accessor and 1.5.0 added no public symbol to probe for. The
+`libei-floor` job builds both affected releases and asserts that reading agrees
+with the release it just built, so a library installed under a name this cannot
+parse shows up as a failing job rather than a silently disabled gate.
 
 ### Checked against the headers
 

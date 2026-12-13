@@ -131,6 +131,26 @@ Because loading is lazy, this is raised at the first *call*, not at import —
 so an application can import this package, discover the libraries are absent,
 and fall back to something else without ever handling an ImportError.
 
+## `RuntimeError` saying this libei segfaults on a teardown
+
+Creating a `Sender` or `Receiver` raises it on libei **1.3.901** and **1.4.0**,
+the two releases where `ei_disconnect()` dereferences a connection that does
+not exist yet: any context torn down before the server's handshake arrives
+takes the process down with it, and libei reaches that code from inside its own
+`ei_dispatch()` too, when the connection drops first. Debian trixie ships
+1.3.901. Refusing the context is the only honest answer — a crash is not
+something a caller can catch.
+
+What to do, in order of preference: install libei **1.5.0 or newer** (upstream's
+fix, and what every other distribution this has been run on carries), or fall
+back to another input path for the duration. If your server always completes
+the handshake and never goes away mid-connect, set
+`PYTHON_LIBEI_ALLOW_PRE_HANDSHAKE_CRASH=1` to use it anyway; the warning that
+prints then is the whole of the safety net.
+
+The measurement and the upstream reasoning are in
+[developers/verification.md](developers/verification.md#libei-13901-and-140-crash-on-a-teardown-before-the-handshake).
+
 ## The portal dialog appears, I approve it, and nothing happens
 
 Earlier testing on GNOME 44 saw the round trip hang indefinitely even after

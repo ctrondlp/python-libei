@@ -22,10 +22,10 @@ from collections.abc import Callable, Sequence
 
 import pytest
 
-from conftest import requires_libei, requires_symbol
+from conftest import requires_libei, requires_symbol, requires_usable_ei_context
 from libei import ei, eis
 
-pytestmark = [pytest.mark.integration, requires_libei]
+pytestmark = [pytest.mark.integration, requires_libei, requires_usable_ei_context]
 
 
 class Pair:
