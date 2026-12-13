@@ -32,7 +32,14 @@ All notable changes to python-libei are recorded here. The format follows
   version behind the refusal is read from the mapped library's file name —
   libei has no runtime version accessor and 1.5.0 added no public symbol to
   probe for — and a version that cannot be read is treated as unaffected,
-  since not knowing is not evidence of a broken library.
+  since not knowing is not evidence of a broken library. That reading
+  tolerates the two things `/proc/self/maps` does to a path, both measured
+  here rather than assumed: the kernel's `(deleted)` suffix on a library
+  replaced while still mapped, without which a package upgrade under a
+  running process switches the refusal off exactly when two libei versions
+  are in play; and a filename *elsewhere* in the map that is not valid UTF-8,
+  which a plain text read turns into a `UnicodeDecodeError` raised out of
+  every context creation, on any libei.
 
 - **`set_socket()` raises on libei 1.0.x/1.1.x when the connect fails,
   instead of silently succeeding on a dead socket.** Found by the weekly

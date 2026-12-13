@@ -198,6 +198,16 @@ jobs:
           version = _capi.libei.lib.installed_version()
           print(f"version read from the mapped file: {version}")
           assert version is not None, "the built libei's file name carries no version"
+          # What this step's name promises: the library answering is the one
+          # just built, not merely one on the same side of the crash range --
+          # a runner's own libei would otherwise satisfy a 1.0.0 leg.
+          # Normalized the way installed_version() normalizes a prerelease.
+          major, minor, micro = (int(part) for part in built.split("."))
+          expected = (major, minor + 1, 0) if micro >= 900 else (major, minor, micro)
+          assert version == expected, (
+              f"built libei {built} (reads as {expected}) but the loader found "
+              f"{version}"
+          )
           refused = ei._teardown_crashes_before_handshake()
           print(f"pre-handshake teardown crashes: {refused}")
           assert refused == (built in {"1.3.901", "1.4.0"}), (

@@ -249,3 +249,41 @@ def test_a_mapping_without_a_three_part_version_has_no_version(
 def test_a_library_that_cannot_be_loaded_has_no_version() -> None:
     lib = LazyLibrary("this-library-definitely-does-not-exist.so.999")
     assert lib.installed_version() is None
+
+
+def test_a_library_replaced_while_mapped_keeps_its_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A package upgrade under a running process: the kernel keeps the old
+    # mapping and appends its own " (deleted)". Measured on this box by
+    # unlinking a dlopen'd copy -- the four mapping lines stay, with that
+    # suffix. Reading it as "no version here" would switch a version-keyed
+    # refusal off at exactly the moment two libei versions are in play.
+    lib = _with_fake_maps(monkeypatch, "/usr/lib64/libei.so.1.4.0 (deleted)")
+    assert lib.installed_version() == (1, 4, 0)
+
+
+def test_a_mapping_whose_name_is_not_utf8_does_not_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Any mapped file can carry a filename that is not valid UTF-8 -- it does
+    # not have to be a library, and has nothing to do with libei. A plain
+    # read_text() raises UnicodeDecodeError on it, which is not an OSError,
+    # so this method would raise instead of answering and take every context
+    # creation with it.
+    lib = LazyLibrary("libei.so.1")
+    monkeypatch.setattr(LazyLibrary, "_ensure_loaded", lambda self: None)
+    raw = (
+        b"7f10-7f11 r--p 00000000 00:1f 1 /tmp/odd-\xff-name.bin\n"
+        b"7f20-7f21 r-xp 00000000 00:1f 2 /usr/lib64/libei.so.1.6.0\n"
+    )
+
+    def read_text(self: pathlib.Path, *args: object, **kwargs: object) -> str:
+        # strict by default, so dropping the errors= argument shows up here
+        # as the UnicodeDecodeError it would really be, not as a KeyError.
+        errors = kwargs.get("errors") or "strict"
+        assert isinstance(errors, str)
+        return raw.decode("utf-8", errors)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    assert lib.installed_version() == (1, 6, 0)

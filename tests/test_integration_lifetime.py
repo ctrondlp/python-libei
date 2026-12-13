@@ -17,7 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from conftest import requires_libei, requires_usable_ei_context
+from conftest import (
+    requires_a_safe_pre_handshake_teardown,
+    requires_libei,
+    requires_usable_ei_context,
+)
 from libei import ei, eis
 from test_integration_extras import Pair
 
@@ -52,6 +56,7 @@ def test_a_released_event_raises_runtime_error_from_a_real_call() -> None:
             read(kept[0])
 
 
+@requires_a_safe_pre_handshake_teardown
 def test_a_second_transport_setup_is_refused_in_python_not_an_abort() -> None:
     # ei_setup_backend_fd() and ei_setup_backend_socket() both open on
     # assert(!ei->backend): a second setup reaching C does not fail, it

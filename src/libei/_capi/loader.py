@@ -89,6 +89,10 @@ class LazyLibrary:
         to refuse something must treat ``None`` as "unknown", never as a
         particular version.
 
+        A library that was replaced or removed while still mapped keeps its
+        version: the kernel's ``(deleted)`` marker is stripped rather than
+        read as a different name.
+
         A micro of 900 or more is upstream's prerelease numbering for the
         *next* minor -- Debian 13 ships 1.3.901, a snapshot on the way to
         1.4 that already exports the 1.4 symbols -- so it is normalized to
@@ -100,12 +104,27 @@ class LazyLibrary:
         except LibraryNotFoundError:
             return None
         try:
-            maps = pathlib.Path("/proc/self/maps").read_text()
+            # surrogateescape, not the locale codec: any one mapping with a
+            # filename that is not valid UTF-8 -- somebody else's data file,
+            # nothing to do with libei -- makes a plain read_text() raise
+            # UnicodeDecodeError, which is not an OSError and so would leave
+            # this method raising instead of answering. Measured with a
+            # mapped file whose name carried a 0xff byte.
+            maps = pathlib.Path("/proc/self/maps").read_text(errors="surrogateescape")
         except OSError:
             return None
         stem = self._soname.split(".so")[0]
         for line in maps.splitlines():
-            found = re.search(rf"/{re.escape(stem)}\.so\.(\d+)\.(\d+)\.(\d+)$", line)
+            # The optional " (deleted)" is the kernel's, not the path's: a
+            # library replaced on disk while still mapped -- a package
+            # upgrade under a running process -- keeps its mapping with that
+            # suffix appended. Anchoring without it read as "no version
+            # here", which silently turns a version-keyed refusal off at
+            # exactly the moment a system has two libei versions in play.
+            found = re.search(
+                rf"/{re.escape(stem)}\.so\.(\d+)\.(\d+)\.(\d+)(?: \(deleted\))?$",
+                line,
+            )
             if found:
                 major, minor, micro = (int(part) for part in found.groups())
                 if micro >= 900:

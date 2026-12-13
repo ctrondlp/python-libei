@@ -576,6 +576,11 @@ def test_a_libei_that_crashes_on_a_pre_handshake_teardown_creates_no_context(
     # refusal has to come before the context exists -- a context that cannot
     # be freed is worse than no context.
     _pretend_libei_version(monkeypatch, (1, 4, 0))
+    # A developer who exported the override to get work done on an affected
+    # library would otherwise see this test fail for an unrelated reason:
+    # the guard would let the fake allocator through and `_new()` would
+    # raise ei.Error on its NULL instead of refusing.
+    monkeypatch.delenv(ei._ALLOW_CRASHING_TEARDOWN_ENV, raising=False)
     created: list[object] = []
     for name in ("new_sender", "new_receiver"):
         monkeypatch.setattr(_capi.libei, name, lambda u, _n=name: created.append(_n))
