@@ -148,6 +148,12 @@ the handshake and never goes away mid-connect, set
 `PYTHON_LIBEI_ALLOW_PRE_HANDSHAKE_CRASH=1` to use it anyway; the warning that
 prints then is the whole of the safety net.
 
+To decide this without provoking the exception — a harness picking an input
+backend, rather than a program that just wants a context — call
+`ei.unusable_reason()`, which returns that same sentence or `None`;
+`ei.installed_version()` gives the version it read. Both are described in
+[install.md](install.md#3-checking-what-you-have).
+
 The measurement and the upstream reasoning are in
 [developers/verification.md](developers/verification.md#libei-13901-and-140-crash-on-a-teardown-before-the-handshake).
 

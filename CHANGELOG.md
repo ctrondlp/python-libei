@@ -5,6 +5,31 @@ All notable changes to python-libei are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.8.5] - 2026-12-13
+
+### Added
+
+- **`ei.unusable_reason()` and `ei.installed_version()`, so a caller can ask
+  instead of constructing something and catching.** `is_available()` reports
+  that the library *loaded*, which 0.8.4's refusal makes a different question
+  from whether a context can be created — and the first consumer of that
+  distinction is pyguitest, whose `eiinput` backend decides between input
+  paths by probing rather than by provoking exceptions, and whose session
+  composition only understands its own "backend unavailable" vocabulary.
+  `unusable_reason()` returns `None` when creation will work and otherwise
+  the exact sentence creation would raise, override included, built from the
+  same string the exception carries so a probe and an exception cannot drift
+  into two stories. `installed_version()` surfaces the version that answer
+  rests on, `None` meaning unknown rather than old — read from the mapped
+  file name, since libei publishes no runtime version call.
+
+- **The gate script's tag check no longer fires on a dirty tree.** It compares
+  the packaged version with HEAD's tag, which only describes what was built
+  when nothing is uncommitted — and preparing a release leaves exactly that:
+  a bumped version sitting on the previous release's tag. It failed this
+  release's own prep. CI, which the check exists for, always builds a clean
+  checkout, so the protection is unchanged where it matters.
+
 ## [0.8.4] - 2026-12-13
 
 ### Fixed

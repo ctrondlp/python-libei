@@ -631,6 +631,44 @@ def test_the_opt_in_lets_an_affected_libei_through_with_one_warning(
     assert ei._ALLOW_CRASHING_TEARDOWN_ENV in warnings[0].getMessage()
 
 
+def test_unusable_reason_says_exactly_what_a_creation_would_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A caller that probes and a caller that tries must be told the same
+    # thing: the probe exists so a backend can decline without constructing
+    # anything, and two wordings would be two different stories.
+    _pretend_libei_version(monkeypatch, (1, 4, 0))
+    monkeypatch.delenv(ei._ALLOW_CRASHING_TEARDOWN_ENV, raising=False)
+    monkeypatch.setattr(_capi.libei, "new_sender", lambda u: 0)
+
+    reason = ei.unusable_reason()
+    assert reason is not None
+    with pytest.raises(RuntimeError) as raised:
+        ei.Sender._new()
+    assert str(raised.value) == reason
+
+
+def test_unusable_reason_is_none_when_a_context_can_be_created(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pretend_libei_version(monkeypatch, (1, 6, 0))
+    assert ei.unusable_reason() is None
+    # And on an affected library the override is part of the answer, because
+    # it is part of what creation will do.
+    _pretend_libei_version(monkeypatch, (1, 4, 0))
+    monkeypatch.setenv(ei._ALLOW_CRASHING_TEARDOWN_ENV, "1")
+    assert ei.unusable_reason() is None
+
+
+def test_installed_version_reports_what_the_loader_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pretend_libei_version(monkeypatch, (1, 3, 0))
+    assert ei.installed_version() == (1, 3, 0)
+    _pretend_libei_version(monkeypatch, None)
+    assert ei.installed_version() is None
+
+
 # --- accessor type checking -------------------------------------------------
 
 

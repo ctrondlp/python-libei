@@ -75,8 +75,46 @@ def _next_emulating_sequence() -> int:
 
 
 def is_available() -> bool:
-    """Whether libei.so.1 can be loaded on this system."""
+    """Whether libei.so.1 can be loaded on this system.
+
+    Loadable is not the same as usable: see :func:`unusable_reason`, which
+    an installed-but-unusable libei is reported by.
+    """
     return _capi.libei.lib.is_available()
+
+
+def installed_version() -> tuple[int, int, int] | None:
+    """The installed libei's version, or ``None`` where it cannot be read.
+
+    Read from the mapped library's file name, because libei exports no
+    runtime version accessor. ``None`` means unknown -- not old, and not
+    broken: the library may not load, the process may not be on Linux, or
+    the file may carry no version suffix. A prerelease micro (900 or more)
+    reads as the next minor, since that is what such a snapshot carries;
+    Debian 13's 1.3.901 answers ``(1, 4, 0)``.
+    """
+    return _capi.libei.lib.installed_version()
+
+
+def unusable_reason() -> str | None:
+    """Why :class:`Sender`/:class:`Receiver` cannot be created here, if so.
+
+    ``None`` when a context can be created. Otherwise the sentence
+    :meth:`Sender.create_for_fd` and its siblings would raise, so a caller
+    that probes capabilities rather than catching exceptions -- a test
+    harness choosing an input backend, say -- can decline for the same
+    reason and say why, without constructing anything first.
+
+    Today that is exactly one condition: the libei 1.3.901/1.4.0
+    pre-handshake teardown crash described in
+    ``docs/developers/verification.md``. The answer honours the override
+    environment variable, so it reports what creation will actually do.
+    """
+    if not _teardown_crashes_before_handshake():
+        return None
+    if os.environ.get(_ALLOW_CRASHING_TEARDOWN_ENV):
+        return None
+    return _CRASHING_TEARDOWN_REASON
 
 
 # libei 1.3.901 and 1.4.0 segfault when any ei context is torn down before
@@ -111,6 +149,18 @@ _TEARDOWN_CRASH_FIXED_IN = (1, 5, 0)
 # because it is a property of the installed library, not of one call.
 _ALLOW_CRASHING_TEARDOWN_ENV = "PYTHON_LIBEI_ALLOW_PRE_HANDSHAKE_CRASH"
 
+# One wording, two readers: the exception a creation raises and the reason
+# unusable_reason() hands a caller that asked instead of tried. Keeping them
+# literally the same string is the point -- a probe that declines and an
+# exception that explains must not drift into two different stories.
+_CRASHING_TEARDOWN_REASON = (
+    "this libei (1.3.901 or 1.4.0) segfaults when an ei context is torn down "
+    "before its handshake completes, including from inside its own "
+    "ei_dispatch() when the server goes away first, so no context is created "
+    "here. Upstream fixed it in 1.5.0; Debian trixie ships an affected "
+    f"1.3.901. Set {_ALLOW_CRASHING_TEARDOWN_ENV}=1 to use it anyway."
+)
+
 _warned_about_crashing_teardown = False
 
 
@@ -138,25 +188,19 @@ def _refuse_a_crashing_libei() -> None:
     better refused than handed out.
     """
     global _warned_about_crashing_teardown
-    if not _teardown_crashes_before_handshake():
-        return
-    if os.environ.get(_ALLOW_CRASHING_TEARDOWN_ENV):
-        if not _warned_about_crashing_teardown:
-            _warned_about_crashing_teardown = True
-            logger.warning(
-                "%s is set: using a libei (1.3.901/1.4.0) that segfaults when "
-                "a context is torn down before its handshake completes",
-                _ALLOW_CRASHING_TEARDOWN_ENV,
-            )
-        return
-    raise RuntimeError(
-        "this libei (1.3.901 or 1.4.0) segfaults when an ei context is torn "
-        "down before its handshake completes, including from inside its own "
-        "ei_dispatch() when the server goes away first, so no context is "
-        "created here. Upstream fixed it in 1.5.0; Debian trixie ships an "
-        f"affected 1.3.901. Set {_ALLOW_CRASHING_TEARDOWN_ENV}=1 to use it "
-        "anyway."
-    )
+    reason = unusable_reason()
+    if reason is not None:
+        raise RuntimeError(reason)
+    # Usable, but say so once if that is only because the override is set:
+    # unusable_reason() answers None either way, and the difference between
+    # "fine" and "you accepted this" belongs in the log.
+    if _teardown_crashes_before_handshake() and not _warned_about_crashing_teardown:
+        _warned_about_crashing_teardown = True
+        logger.warning(
+            "%s is set: using a libei (1.3.901/1.4.0) that segfaults when "
+            "a context is torn down before its handshake completes",
+            _ALLOW_CRASHING_TEARDOWN_ENV,
+        )
 
 
 class Error(Exception):
@@ -1463,5 +1507,7 @@ __all__ = [
     "TouchEvent",
     "TouchUpEvent",
     "XkbModifiersEvent",
+    "installed_version",
     "is_available",
+    "unusable_reason",
 ]
