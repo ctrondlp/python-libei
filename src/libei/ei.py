@@ -79,6 +79,86 @@ def is_available() -> bool:
     return _capi.libei.lib.is_available()
 
 
+# libei 1.3.901 and 1.4.0 segfault when any ei context is torn down before
+# its handshake finishes. ei_disconnect() calls
+# ei_connection_remove_pending_callbacks(ei->connection) whenever the state
+# is anything but EI_STATE_NEW -- but the connection object is created only
+# when the *server's* handshake message arrives, so in EI_STATE_BACKEND
+# (transport set up, nothing exchanged yet) the pointer is still NULL and
+# that helper walks its list without checking. Upstream closed it in 1.5.0
+# by widening the guard to `state != EI_STATE_NEW && state !=
+# EI_STATE_BACKEND`; 1.2.1 and older never had the crashing call at all.
+#
+# Three paths reach it, which is why creating such a context is refused
+# rather than the two reachable ones being patched over: disconnect(), the
+# finalizer's ei_unref() -- and libei's own error handling inside
+# ei_dispatch() when the server goes away before replying, which no
+# binding can intercept. Measured against Debian trixie's 1.3.901; see
+# docs/developers/verification.md.
+#
+# Asked as a version, not as a capability, for once: 1.5.0 added no public
+# function at all (its only header change was ei_event_free giving way to a
+# declared-but-never-exported ei_event_ref), so there is no symbol whose
+# presence separates a fixed build from a crashing one. The file name behind
+# the soname is the only evidence there is -- and 1.3.901 normalizes to
+# 1.4.0, so the half-open range below names exactly the two releases.
+_TEARDOWN_CRASH_FIRST = (1, 4, 0)
+_TEARDOWN_CRASH_FIXED_IN = (1, 5, 0)
+
+# Set to any non-empty value to use an affected libei anyway -- for a
+# caller who knows their server always completes the handshake and never
+# goes away mid-connect. An environment variable rather than an argument
+# because it is a property of the installed library, not of one call.
+_ALLOW_CRASHING_TEARDOWN_ENV = "PYTHON_LIBEI_ALLOW_PRE_HANDSHAKE_CRASH"
+
+_warned_about_crashing_teardown = False
+
+
+def _teardown_crashes_before_handshake() -> bool:
+    """Whether the installed libei segfaults on a pre-handshake teardown.
+
+    False when the version cannot be read at all: an unreadable version is
+    not evidence of a broken one, and refusing on a guess would deny a
+    working library to anyone whose libei is installed under a name this
+    cannot parse.
+    """
+    version = _capi.libei.lib.installed_version()
+    if version is None:
+        return False
+    return _TEARDOWN_CRASH_FIRST <= version < _TEARDOWN_CRASH_FIXED_IN
+
+
+def _refuse_a_crashing_libei() -> None:
+    """Raise before allocating a context an affected libei cannot free.
+
+    Checked at creation, not at teardown, because the crash is not
+    confined to the calls this package makes: libei reaches the same code
+    from inside ei_dispatch() when the connection drops before the
+    handshake completes. A context that cannot be torn down safely is
+    better refused than handed out.
+    """
+    global _warned_about_crashing_teardown
+    if not _teardown_crashes_before_handshake():
+        return
+    if os.environ.get(_ALLOW_CRASHING_TEARDOWN_ENV):
+        if not _warned_about_crashing_teardown:
+            _warned_about_crashing_teardown = True
+            logger.warning(
+                "%s is set: using a libei (1.3.901/1.4.0) that segfaults when "
+                "a context is torn down before its handshake completes",
+                _ALLOW_CRASHING_TEARDOWN_ENV,
+            )
+        return
+    raise RuntimeError(
+        "this libei (1.3.901 or 1.4.0) segfaults when an ei context is torn "
+        "down before its handshake completes, including from inside its own "
+        "ei_dispatch() when the server goes away first, so no context is "
+        "created here. Upstream fixed it in 1.5.0; Debian trixie ships an "
+        f"affected 1.3.901. Set {_ALLOW_CRASHING_TEARDOWN_ENV}=1 to use it "
+        "anyway."
+    )
+
+
 class Error(Exception):
     """A libei call failed.
 
@@ -1307,6 +1387,7 @@ class Sender(Context):
     @classmethod
     def _new(cls) -> int:
         """A new sender from the C library, or an error if it returned NULL."""
+        _refuse_a_crashing_libei()
         pointer = _capi.libei.new_sender(c_void_p(None))
         if not pointer:
             raise Error("ei_new_sender() returned NULL")
@@ -1331,6 +1412,7 @@ class Receiver(Context):
     @classmethod
     def _new(cls) -> int:
         """A new receiver from the C library, or an error if it returned NULL."""
+        _refuse_a_crashing_libei()
         pointer = _capi.libei.new_receiver(c_void_p(None))
         if not pointer:
             raise Error("ei_new_receiver() returned NULL")

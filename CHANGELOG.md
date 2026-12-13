@@ -5,9 +5,34 @@ All notable changes to python-libei are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
-## [Unreleased]
+## [0.8.4] - 2026-12-13
 
 ### Fixed
+
+- **No context is created on a libei whose teardown segfaults — 1.3.901 and
+  1.4.0.** Found by running the suite against Debian trixie's own libei for
+  the first time, extracted from that distribution's packages: it died
+  mid-run, in `ei_disconnect()`, on a context whose handshake had never
+  completed. Upstream's `ei_disconnect()` calls
+  `ei_connection_remove_pending_callbacks(ei->connection)` for every state but
+  `EI_STATE_NEW`, while the connection object is created only when the
+  server's handshake message is handled — so in `EI_STATE_BACKEND` (transport
+  set up, nothing exchanged yet) the pointer is still NULL and that helper
+  walks its list unguarded. The crashing call arrived in 1.3.901 and upstream
+  widened the guard to `state != EI_STATE_NEW && state != EI_STATE_BACKEND` in
+  1.5.0, which makes those two releases the whole affected set — read in
+  upstream's source rather than inferred from the crash. Three paths reach it:
+  `disconnect()`, the finalizer's `ei_unref()`, and libei's own error handling
+  inside `ei_dispatch()` when the connection drops before the handshake
+  completes. The third is not interceptable from Python, so `Sender` and
+  `Receiver` creation now refuses on those releases instead of handing out a
+  context that cannot be freed, and says what to install instead;
+  `PYTHON_LIBEI_ALLOW_PRE_HANDSHAKE_CRASH=1` lifts the refusal, with a
+  warning, for a caller whose server always completes the handshake. The
+  version behind the refusal is read from the mapped library's file name —
+  libei has no runtime version accessor and 1.5.0 added no public symbol to
+  probe for — and a version that cannot be read is treated as unaffected,
+  since not knowing is not evidence of a broken library.
 
 - **`set_socket()` raises on libei 1.0.x/1.1.x when the connect fails,
   instead of silently succeeding on a dead socket.** Found by the weekly
@@ -55,6 +80,40 @@ All notable changes to python-libei are recorded here. The format follows
   hash mismatch rather than carrying on), and a Dependabot config watches
   the action tags weekly, which is what keeps deliberate version-tag pins
   current instead of hash pins.
+
+- **The weekly from-source CI job builds the two releases its matrix used to
+  bracket.** It ran 1.0.0 and 1.1.0 (the declared floor) while the `test` job
+  covered Ubuntu's 1.2.1 and development tracked 1.6.x — so 1.3.901 and 1.4.0
+  sat between the legs, which is how a segfault on the libei Debian trixie
+  ships reached a release of this package without a single job able to see it.
+  Both are now built and run against weekly, and the job asserts that the
+  version it reads out of the mapped file name agrees with the release it just
+  built, so a library installed under an unexpected name fails the job rather
+  than quietly switching the refusal off.
+
+### Documented
+
+- **The pages that describe the declared floor now describe the job that
+  executes it.** README, CONTRIBUTING, AGENTS and the verification page all
+  still called the 1.0.0 floor header-checked only, which stopped being
+  true when the weekly from-source `libei-floor` job landed in 0.7.0 — the
+  job that then found this release's `set_socket()` bug, which no
+  header check could have seen. The same pass corrected a stale portal
+  verification date, `cancel()` arriving as a plain release rather than a
+  no-op, `Client.pid` as socket-backend-only, the `PortalError` row, the
+  number of places a version bump has to touch (five, counting the release
+  tag CI checks the sdist against, not four), 1.5.0 in the ABI header loop,
+  and US spellings throughout.
+
+- **What these bindings are for, and what a portal can actually promise.**
+  The README now names pyguitest as the project they serve, scopes the
+  portal verification claim to the Linux/GNOME session it was measured on,
+  promises only what a portal can on consent persistence, and links the
+  glossary shared with that project. `tests/test_documentation_shape.py`
+  now mints GitHub's own heading anchors — leading dashes, dash runs and
+  duplicate-heading suffixes included — so a cross-page link that a
+  forgiving renderer resolves and GitHub does not fails here instead of in
+  a reader's browser.
 
 ## [0.8.3] - 2026-12-04
 

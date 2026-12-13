@@ -11,6 +11,7 @@ asked to load doesn't exist there.
 
 from __future__ import annotations
 
+import pathlib
 import sys
 from ctypes import ArgumentError, c_char_p, c_int, c_void_p, util
 
@@ -196,3 +197,55 @@ def test_a_released_object_raises_runtime_error_not_ctypes_argument_error() -> N
         abs_(object())
     # And a good call is unaffected.
     assert abs_(0) == 0
+
+
+# -- the version behind the soname -------------------------------------------
+
+_MAPS_TEMPLATE = """\
+7f1000000000-7f1000002000 r--p 00000000 00:1f 1234 {path}
+7f1000002000-7f1000020000 r-xp 00002000 00:1f 1234 {path}
+"""
+
+
+def _with_fake_maps(monkeypatch: pytest.MonkeyPatch, path: str) -> LazyLibrary:
+    """A loaded-looking libei.so.1 whose only mapping is ``path``."""
+    lib = LazyLibrary("libei.so.1")
+    # The library itself is irrelevant here: installed_version() loads it
+    # only so that a mapping exists to read, and the mapping is the fake.
+    monkeypatch.setattr(LazyLibrary, "_ensure_loaded", lambda self: None)
+    monkeypatch.setattr(
+        pathlib.Path,
+        "read_text",
+        lambda self, *args, **kwargs: _MAPS_TEMPLATE.format(path=path),
+    )
+    return lib
+
+
+def test_the_version_is_read_from_the_mapped_file_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib = _with_fake_maps(monkeypatch, "/usr/lib64/libei.so.1.6.0")
+    assert lib.installed_version() == (1, 6, 0)
+
+
+def test_a_prerelease_micro_counts_as_the_next_minor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Debian 13's 1.3.901 is a snapshot on the way to 1.4 and carries the
+    # 1.4 symbols; read literally it would sort below every 1.4 marker.
+    lib = _with_fake_maps(monkeypatch, "/usr/lib/x86_64-linux-gnu/libei.so.1.3.901")
+    assert lib.installed_version() == (1, 4, 0)
+
+
+def test_a_mapping_without_a_three_part_version_has_no_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The soname itself, which is what a build with no versioned file leaves
+    # mapped: unknown, and the caller must not read that as a version.
+    lib = _with_fake_maps(monkeypatch, "/usr/lib64/libei.so.1")
+    assert lib.installed_version() is None
+
+
+def test_a_library_that_cannot_be_loaded_has_no_version() -> None:
+    lib = LazyLibrary("this-library-definitely-does-not-exist.so.999")
+    assert lib.installed_version() is None

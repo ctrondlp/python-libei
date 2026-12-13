@@ -26,10 +26,10 @@ from pathlib import Path
 
 import pytest
 
-from conftest import has_symbol, requires_libei
+from conftest import has_symbol, requires_libei, requires_usable_ei_context
 from libei import ei, eis
 
-pytestmark = [pytest.mark.integration, requires_libei]
+pytestmark = [pytest.mark.integration, requires_libei, requires_usable_ei_context]
 
 # What the client sends as its start_emulating sequence, and what the server
 # should read back for it. They are the same number only on libei 1.6+:

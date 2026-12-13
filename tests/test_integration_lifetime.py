@@ -17,11 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from conftest import requires_libei
+from conftest import requires_libei, requires_usable_ei_context
 from libei import ei, eis
 from test_integration_extras import Pair
 
-pytestmark = [pytest.mark.integration, requires_libei]
+pytestmark = [pytest.mark.integration, requires_libei, requires_usable_ei_context]
 
 
 def test_a_released_event_raises_runtime_error_from_a_real_call() -> None:

@@ -30,6 +30,15 @@ requires_libei = pytest.mark.skipif(
     reason="libei.so.1 and/or libeis.so.1 not installed",
 )
 
+requires_usable_ei_context = pytest.mark.skipif(
+    ei_mod._teardown_crashes_before_handshake(),
+    reason=(
+        "libei 1.3.901/1.4.0 segfaults when a context is torn down before its "
+        "handshake completes, so creating one is refused -- see "
+        "docs/developers/verification.md"
+    ),
+)
+
 
 def has_symbol(soname: str, symbol: str) -> bool:
     """Whether the installed native library exports ``symbol``.

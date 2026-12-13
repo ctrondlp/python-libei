@@ -12,6 +12,8 @@ callers can check :meth:`LazyLibrary.is_available` before depending on it.
 from __future__ import annotations
 
 import ctypes
+import pathlib
+import re
 import threading
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -75,6 +77,41 @@ class LazyLibrary:
         except LibraryNotFoundError:
             return False
         return True
+
+    def installed_version(self) -> tuple[int, int, int] | None:
+        """The version in the loaded library's file name (``libei.so.1.6.0``).
+
+        libei exports no runtime version accessor, so the file name behind
+        the version-less soname is the only thing to read -- which is why
+        this answers ``None`` whenever it cannot be read: the library will
+        not load, ``/proc/self/maps`` is unavailable (not Linux), or the
+        mapped file carries no version suffix. A caller deciding whether
+        to refuse something must treat ``None`` as "unknown", never as a
+        particular version.
+
+        A micro of 900 or more is upstream's prerelease numbering for the
+        *next* minor -- Debian 13 ships 1.3.901, a snapshot on the way to
+        1.4 that already exports the 1.4 symbols -- so it is normalized to
+        that next minor. Read literally, 1.3.901 "predates" every 1.4
+        marker while carrying everything they mark.
+        """
+        try:
+            self._ensure_loaded()
+        except LibraryNotFoundError:
+            return None
+        try:
+            maps = pathlib.Path("/proc/self/maps").read_text()
+        except OSError:
+            return None
+        stem = self._soname.split(".so")[0]
+        for line in maps.splitlines():
+            found = re.search(rf"/{re.escape(stem)}\.so\.(\d+)\.(\d+)\.(\d+)$", line)
+            if found:
+                major, minor, micro = (int(part) for part in found.groups())
+                if micro >= 900:
+                    return (major, minor + 1, 0)
+                return (major, minor, micro)
+        return None
 
     @property
     def soname(self) -> str:

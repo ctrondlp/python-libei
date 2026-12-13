@@ -96,31 +96,6 @@ def _declared(prefix: str) -> dict[str, tuple[tuple[type, ...], type | None]]:
 # -- the installed library ---------------------------------------------------
 
 
-def _installed_version(soname: str) -> tuple[int, ...] | None:
-    """The version in the loaded library's file name (``libei.so.1.6.0``).
-
-    A micro of 900 or more is upstream's prerelease numbering for the *next*
-    minor -- Debian 13 ships 1.3.901, a snapshot on the way to 1.4 that
-    already exports the 1.4 symbols -- so it is normalized to that next
-    minor. Read literally, 1.3.901 "predates" every 1.4 marker while
-    carrying everything they mark, which failed the absent-function pin
-    below on a library whose only sin was being packaged mid-cycle.
-    """
-    try:
-        maps = Path("/proc/self/maps").read_text()
-    except OSError:
-        return None
-    stem = soname.split(".so")[0]
-    for line in maps.splitlines():
-        found = re.search(rf"/{re.escape(stem)}\.so\.(\d+\.\d+\.\d+)$", line)
-        if found:
-            major, minor, micro = _version(found.group(1))
-            if micro >= 900:
-                return (major, minor + 1, 0)
-            return (major, minor, micro)
-    return None
-
-
 @pytest.mark.parametrize("prefix", sorted(_LIBRARIES))
 def test_every_declared_function_is_exported_by_the_installed_library(
     prefix: str,
@@ -130,7 +105,7 @@ def test_every_declared_function_is_exported_by_the_installed_library(
         pytest.skip(f"{lib.soname} is not installed")
     handle = lib._ensure_loaded()
     marked = _marked_versions(prefix)
-    installed = _installed_version(lib.soname)
+    installed = lib.installed_version()
 
     missing = sorted(n for n in _declared(prefix) if not hasattr(handle, n))
     unmarked = [n for n in missing if n not in marked]
@@ -156,7 +131,7 @@ def test_the_marked_functions_really_are_absent_from_a_library_that_predates_the
     # and the binding says so by name rather than crashing.
     if not c_libei.lib.is_available():
         pytest.skip("libei is not installed")
-    installed = _installed_version(c_libei.lib.soname)
+    installed = c_libei.lib.installed_version()
     if installed is None:
         pytest.skip("cannot read the installed libei version here")
     handle = c_libei.lib._ensure_loaded()
