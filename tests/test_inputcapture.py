@@ -1063,6 +1063,51 @@ def test_close_ends_the_portal_session() -> None:
     assert ("Close", None) in [(c[0], c[1]) for c in connection.calls]
 
 
+def test_a_failing_close_of_the_eis_fd_does_not_raise_out_of_cleanup() -> None:
+    """The one residual `docs/validation.md` called fault-injection-only.
+
+    `close()` runs from `__exit__` as well as by hand, so an `OSError` from
+    `os.close` escaping here would replace whatever exception was already
+    unwinding through the `with` block -- and there is nothing a caller could
+    do about a failed close during teardown anyway. Injected, because no
+    portal and no real fd produces it: `os.close` fails on a descriptor that
+    is already gone, which is the double-close a caller never makes.
+    """
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        with mock.patch("os.close", side_effect=OSError(9, "Bad file descriptor")):
+            session.close()  # must not raise
+    # It still ended the portal session: the failed close is not allowed to
+    # abandon the half of cleanup that talks to the portal.
+    assert "Close" in [c[0] for c in connection.calls]
+    # And the session is genuinely closed afterwards: reading the fd raises
+    # the documented error rather than handing back the one that would not
+    # close. A failed close must not leave a half-closed session readable.
+    with pytest.raises(portal.PortalError):
+        _ = session.eis_fd
+
+
+def test_an_unreachable_session_bus_is_reported_as_a_portal_error() -> None:
+    """`negotiate(connection=None)` asks the bus for itself, and that can fail.
+
+    Every other test here hands in a connection, which is why this line was
+    the other uncovered one: the failure is a GLib error out of
+    `bus_get_sync`, and it must arrive as this package's own `PortalError`
+    rather than as a Gio type a caller would have to import gi to catch.
+    """
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        # install_fake_gi patches sys.modules, so the fake Gio is reached
+        # there rather than through the context manager's own value.
+        sys.modules["gi.repository.Gio"].bus_get_sync = mock.Mock(  # type: ignore[attr-defined]
+            side_effect=FakeGLibError("no session bus in this environment")
+        )
+        with pytest.raises(portal.PortalError) as caught:
+            portal.InputCaptureSession.negotiate()
+    assert "cannot reach the session bus" in str(caught.value)
+
+
 def test_close_is_idempotent() -> None:
     connection = FakeInputCaptureConnection()
     with install_fake_gi(connection):

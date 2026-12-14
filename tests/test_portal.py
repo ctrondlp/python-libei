@@ -922,6 +922,43 @@ def test_close_is_idempotent() -> None:
     assert len(closes) == 1
 
 
+def test_a_failing_close_of_the_eis_fd_does_not_raise_out_of_cleanup() -> None:
+    """The sender-side twin of the InputCapture test of the same name.
+
+    `close()` runs from `__exit__`, so an `OSError` from `os.close` escaping
+    here would replace whatever exception was already unwinding through the
+    `with` block. Injected, because neither a portal nor a real fd produces
+    it on this path.
+    """
+    connection = FakeConnection()
+    with install_fake_gi(connection):
+        session = portal.RemoteDesktopSession.negotiate(connection=connection)
+        with mock.patch("os.close", side_effect=OSError(9, "Bad file descriptor")):
+            session.close()  # must not raise
+    # The portal half of cleanup still ran: a failed fd close is not allowed
+    # to abandon the Session.Close() that ends the portal's own session.
+    assert "Close" in [c[0] for c in connection.calls]
+    with pytest.raises(portal.PortalError):
+        _ = session.eis_fd
+
+
+def test_an_unreachable_session_bus_is_reported_as_a_portal_error() -> None:
+    """`negotiate()` with no connection asks the bus for itself, and that can fail.
+
+    Every other test hands a connection in, which is why this was uncovered.
+    The failure must arrive as this package's own `PortalError`, not as a Gio
+    type a caller would need gi imported to catch.
+    """
+    connection = FakeConnection()
+    with install_fake_gi(connection):
+        sys.modules["gi.repository.Gio"].bus_get_sync = mock.Mock(  # type: ignore[attr-defined]
+            side_effect=FakeGLibError("no session bus in this environment")
+        )
+        with pytest.raises(portal.PortalError) as caught:
+            portal.RemoteDesktopSession.negotiate()
+    assert "cannot reach the session bus" in str(caught.value)
+
+
 def test_context_manager_closes_on_exit() -> None:
     connection = FakeConnection()
     with install_fake_gi(connection):
