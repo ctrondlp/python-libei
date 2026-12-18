@@ -100,3 +100,17 @@ working in pyguitest or pyguitest-recorder that traces back to input
 injection or portal negotiation may actually belong here. Check whether a
 fix on this side has a consequence for either sibling repo (a floor version
 bump, a matching fix) before considering the work finished.
+
+**It binds the other way too: a workaround standing in `pyguitest` for
+something this package should expose is a gap *here*.** When the sibling
+reaches past this API — handling the portal or the C library directly for
+something this side could answer, or assembling a stand-in out of what it
+does expose — the fix is to expose it here and raise the floor, not to
+leave the stand-in in place. The granted-device-types field is the worked
+example: both negotiation paths already received it and discarded it, so
+`pyguitest` could not tell a granted capability from a requested one; it
+was added here and read there. A field this package *has* but drops is the
+easiest version of this gap to miss, because nothing upstream errors — the
+caller simply never sees it. So when a sibling needs an answer that the
+protocol already carries, check whether this side is throwing it away
+before deciding it is unavailable.

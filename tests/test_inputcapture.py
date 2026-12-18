@@ -290,6 +290,145 @@ def test_pre_v2_portal_negotiates_through_v1_create_session(version: int) -> Non
     assert options["capabilities"].value == int(portal._ALL_DEVICE_TYPES)
 
 
+def test_the_granted_capabilities_are_read_off_start() -> None:
+    """v2 answers in Start with the device types it actually granted."""
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+    assert session.capabilities == int(
+        portal.DeviceType.KEYBOARD | portal.DeviceType.POINTER
+    )
+
+
+def test_a_partial_grant_is_reported_as_granted_not_as_requested() -> None:
+    """The point of reading the field: asked for everything, given a pointer.
+
+    A caller that trusted its own request would advertise keyboard capture
+    on a session the portal will never deliver one through.
+    """
+    connection = FakeInputCaptureConnection(
+        responses={
+            "Start": (0, {"capabilities": int(portal.DeviceType.POINTER)}),
+            "CreateSession": (0, {"session_handle": "/session/1"}),
+        }
+    )
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+    assert session.capabilities == int(portal.DeviceType.POINTER)
+    assert not session.capabilities & portal.DeviceType.KEYBOARD
+
+
+def test_a_portal_that_grants_nothing_is_not_mistaken_for_silence() -> None:
+    """Zero and None mean opposite things and must not collapse."""
+    connection = FakeInputCaptureConnection(
+        responses={
+            "Start": (0, {"capabilities": 0}),
+            "CreateSession": (0, {"session_handle": "/session/1"}),
+        }
+    )
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+    assert session.capabilities == 0
+    assert session.capabilities is not None
+
+
+def test_a_response_without_the_field_reports_unknown() -> None:
+    """An implementation that never mentions capabilities has said nothing."""
+    connection = FakeInputCaptureConnection(
+        responses={
+            "Start": (0, {}),
+            "CreateSession": (0, {"session_handle": "/session/1"}),
+        }
+    )
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+    assert session.capabilities is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("pointer please", id="non-numeric"),
+        # int(0.9) is 0, and 0 is not "unreadable" here -- it is the portal
+        # explicitly granting nothing. Truncating a malformed double into
+        # that would report a refusal the portal never made.
+        pytest.param(0.9, id="fractional"),
+        # int(inf) raises OverflowError rather than returning anything, and
+        # on the v1 path this parse happens before the cleanup region, so an
+        # escaping exception would leave the portal session open.
+        pytest.param(float("inf"), id="infinite"),
+        pytest.param(float("nan"), id="nan"),
+    ],
+)
+def test_an_off_spec_capabilities_value_reports_unknown(value: Any) -> None:
+    """Anything but an integer is "the portal said nothing", not a refusal."""
+    connection = FakeInputCaptureConnection(
+        responses={
+            "Start": (0, {"capabilities": value}),
+            "CreateSession": (0, {"session_handle": "/session/1"}),
+        }
+    )
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+    assert session.capabilities is None
+
+
+@pytest.mark.parametrize("value", [0.9, float("inf")])
+def test_an_off_spec_grant_on_v1_still_closes_nothing_it_opened(value: Any) -> None:
+    """The v1 parse sits before the cleanup region: it must not raise.
+
+    `_create_input_capture_session_v1` reads the grant from CreateSession's
+    own response, which happens before the try/except that closes a session
+    on failure -- so an exception there would strand an approved portal
+    session with nothing left holding its handle.
+    """
+    connection = FakeInputCaptureConnection(
+        version=1,
+        responses={
+            "CreateSession": (
+                0,
+                {"session_handle": "/session/1", "capabilities": value},
+            ),
+        },
+    )
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+    assert session.capabilities is None
+    assert "Close" not in [call[0] for call in connection.calls]
+
+
+def test_an_unreadable_capabilities_value_reports_unknown() -> None:
+    """Garbage in that field is not worth failing a negotiated session over."""
+    connection = FakeInputCaptureConnection(
+        responses={
+            "Start": (0, {"capabilities": "pointer please"}),
+            "CreateSession": (0, {"session_handle": "/session/1"}),
+        }
+    )
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+    assert session.capabilities is None
+
+
+def test_v1_reads_the_grant_off_create_session_instead() -> None:
+    """v1 has no Start, so the same field rides on CreateSession."""
+    connection = FakeInputCaptureConnection(
+        version=1,
+        responses={
+            "CreateSession": (
+                0,
+                {
+                    "session_handle": "/session/1",
+                    "capabilities": int(portal.DeviceType.TOUCHSCREEN),
+                },
+            ),
+        },
+    )
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+    assert session.capabilities == int(portal.DeviceType.TOUCHSCREEN)
+
+
 def test_v1_portal_refuses_persistence_rather_than_ignoring_it() -> None:
     """persist_mode/restore_token are v2 additions to a method v1 lacks."""
     connection = FakeInputCaptureConnection(version=1)
