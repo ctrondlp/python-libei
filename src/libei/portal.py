@@ -1199,6 +1199,44 @@ def _input_capture_version(
     return _portal_version(reply, _INPUT_CAPTURE)
 
 
+def _granted_capabilities(results: dict[str, Any]) -> int | None:
+    """The ``capabilities`` a portal response carried, or ``None``.
+
+    The InputCapture portal answers with the device types the session may
+    actually capture, which is not necessarily what was requested: a
+    compositor that cannot capture a keyboard will not grant one however
+    politely it is asked. Version 1 carries this in ``CreateSession``'s
+    response and version 2 in ``Start``'s, so both call sites hand their own
+    results here rather than each re-deriving the rule.
+
+    ``None`` rather than ``0`` when the field is absent, and the two mean
+    opposite things: nothing was said, versus nothing was granted. A caller
+    deciding whether to advertise capture needs to tell those apart --
+    reading silence as a refusal would withhold a capability from a portal
+    that simply never mentioned it.
+    """
+    value = results.get("capabilities")
+    if value is None:
+        return None
+    try:
+        return _spec_int(value)
+    except (TypeError, ValueError, OverflowError):
+        # A portal answering with something unreadable has, for this
+        # purpose, said nothing -- the same case as the absent field, and
+        # not worth failing a negotiated session over.
+        #
+        # `_spec_int` rather than a bare `int()`, for the reason that helper
+        # exists: `int(0.9)` is 0, and 0 here is not "unreadable", it is the
+        # portal explicitly granting nothing. Truncating a malformed `d`
+        # into that would report a refusal the portal never made, and the
+        # documented consumer treats a zero grant as exactly that. Rejecting
+        # every float also keeps `inf` from reaching `int()`, which raises
+        # OverflowError -- caught here too, since on the version-1 path this
+        # parse happens *before* the cleanup region and an escaping
+        # exception would leave the portal session open.
+        return None
+
+
 def _create_input_capture_session_v1(
     connection: Any,
     Gio: Any,
@@ -1206,7 +1244,7 @@ def _create_input_capture_session_v1(
     busname: str,
     types: int,
     timeout: float,
-) -> str:
+) -> tuple[str, int | None]:
     """Create an InputCapture session on a portal that predates v2.
 
     v1 has no ``Start`` at all -- that method, like ``CreateSession2``, was
@@ -1216,7 +1254,11 @@ def _create_input_capture_session_v1(
     ``Response`` arrives. ``ConnectToEIS`` is a v1 original, so the rest of
     this class works against such a portal unchanged.
 
-    Returns the session handle. ``persist_mode`` and ``restore_token`` have
+    Returns ``(session handle, granted capabilities)``, the second being the
+    ``capabilities`` the portal answered with -- the device types this
+    session may actually capture, which need not be everything that was
+    asked for -- or ``None`` where the response carried no such field.
+    ``persist_mode`` and ``restore_token`` have
     no v1 equivalent -- both are documented as version 2 additions to
     ``Start``, which does not exist here -- so the caller must reject them
     before getting this far rather than have them silently ignored.
@@ -1243,7 +1285,7 @@ def _create_input_capture_session_v1(
     session_handle = results.get("session_handle")
     if not isinstance(session_handle, str):
         raise PortalError("CreateSession returned no session_handle")
-    return session_handle
+    return session_handle, _granted_capabilities(results)
 
 
 def _classify_signal_payload(
@@ -1662,6 +1704,7 @@ class InputCaptureSession:
         eis_fd: int,
         restore_token: str | None,
         busname: str = _BUS_NAME,
+        capabilities: int | None = None,
     ) -> None:
         """Hold a negotiated capture session's handle, connection and EIS fd.
 
@@ -1678,6 +1721,35 @@ class InputCaptureSession:
         """The token to pass as ``restore_token=`` on the next call to
         avoid re-prompting, or ``None`` -- see
         `RemoteDesktopSession.restore_token`, which this mirrors exactly."""
+        self.capabilities = capabilities
+        """The device types this session may actually capture, or ``None``.
+
+        The portal answers with what it granted, which need not be what was
+        requested -- a compositor that cannot capture a keyboard will not
+        grant one however politely it is asked.
+
+        ``None`` means the portal said nothing: an implementation without
+        the field, or a response that omitted it. That is deliberately
+        distinct from ``0``, which means it answered and granted nothing.
+        A caller deciding whether to advertise capture at all has to tell
+        "unknown" from "refused", because reading silence as a refusal
+        would withhold the capability from a portal that works.
+
+        A plain ``int``, not a :class:`DeviceType`, and that is the one
+        place this module declines to reuse that enum: ``DeviceType`` is
+        the *request* vocabulary, where ``ALL_DEVICES = 0`` means "ask for
+        everything", and a granted mask of zero means the opposite --
+        nothing. Wrapping it would print ``DeviceType.ALL_DEVICES`` for a
+        session that may capture nothing at all. The flag members still
+        test against it directly, which is all a caller needs::
+
+            session = InputCaptureSession.negotiate(capabilities=DeviceType.POINTER)
+            granted = session.capabilities
+            if granted == 0:
+                ...  # answered, and granted nothing
+            elif granted is None or granted & DeviceType.POINTER:
+                ...  # a pointer may be captured, or the portal did not say
+        """
 
     @property
     def session_handle(self) -> str:
@@ -2104,8 +2176,9 @@ class InputCaptureSession:
         else:
             types = capabilities
 
+        granted: int | None = None
         if legacy:
-            session_handle = _create_input_capture_session_v1(
+            session_handle, granted = _create_input_capture_session_v1(
                 connection, Gio, GLib, busname, int(types), timeout
             )
         else:
@@ -2162,6 +2235,10 @@ class InputCaptureSession:
                         "Start", "the user declined the input-capture consent dialog"
                     )
                 new_restore_token = start_results.get("restore_token")
+                # Version 2 answers here with what it granted, where v1
+                # answered in CreateSession. Same field, same meaning, read
+                # the same way -- see `_granted_capabilities`.
+                granted = _granted_capabilities(start_results)
 
             eis_fd = _call_for_fd(
                 connection,
@@ -2181,4 +2258,11 @@ class InputCaptureSession:
             _close_session(connection, Gio, GLib, busname, session_handle)
             raise
 
-        return cls(connection, session_handle, eis_fd, new_restore_token, busname)
+        return cls(
+            connection,
+            session_handle,
+            eis_fd,
+            new_restore_token,
+            busname,
+            capabilities=granted,
+        )

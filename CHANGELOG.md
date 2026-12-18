@@ -5,6 +5,45 @@ All notable changes to python-libei are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.8.6] - 2026-12-17
+
+### Added
+
+- **`InputCaptureSession.capabilities`: the device types the portal
+  actually granted, rather than the ones that were asked for.** Both
+  negotiation paths already received this — version 1 answers it in
+  `CreateSession`, version 2 in `Start` — and both read only the session
+  handle and restore token, dropping the rest on the floor. A caller was
+  therefore left with its own request as the only evidence of what the
+  session can capture, which is not evidence at all: a compositor that
+  cannot capture a keyboard will not grant one however politely it is
+  asked. The first consumer is pyguitest, whose `inputcapture` backend
+  declares `INPUT_CAPTURE` and had nothing to condition that declaration on.
+
+  `None` means the portal said nothing — an implementation without the
+  field, or a response that omitted it — and is deliberately distinct from
+  `0`, which means it answered and granted nothing. Anything deciding
+  whether to advertise capture has to tell "unknown" from "refused":
+  reading silence as a refusal would withhold the capability from a portal
+  that works, and that asymmetry is the whole reason the attribute is
+  three-valued.
+
+  The conversion goes through `_spec_int`, not a bare `int()`, for the
+  reason that helper already documents: `int(0.9)` is `0`, and `0` here is
+  not "unreadable" but the portal explicitly granting nothing, so a
+  truncated malformed double would report a refusal the portal never made.
+  Rejecting every float also keeps `inf` away from `int()`, which raises
+  `OverflowError` — caught alongside the rest, because on the version-1 path
+  this parse happens *before* the cleanup region and an escaping exception
+  would strand an approved portal session.
+
+  A plain `int` rather than a `DeviceType`, and that is the one place this
+  module declines to reuse that enum: `DeviceType` is the *request*
+  vocabulary, where `ALL_DEVICES = 0` means "ask for everything", while a
+  granted mask of zero means the opposite. Wrapping it would print
+  `DeviceType.ALL_DEVICES` for a session that may capture nothing at all.
+  The flag members still test against the int directly.
+
 ## [0.8.5] - 2026-12-13
 
 ### Added
