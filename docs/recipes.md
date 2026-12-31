@@ -189,7 +189,26 @@ compositor works out which keys that means under the active layout:
 
 ```python
 device.start_emulating().text_utf8("héllo").frame().stop_emulating()
-device.start_emulating().text_keysym(0x61, True).frame().stop_emulating()
+
+device.start_emulating().text_keysym(0x61, True).frame()   # press, and…
+device.text_keysym(0x61, False).frame().stop_emulating()   # …release
+```
+
+`text_utf8()` sends finished text, but a keysym is press/release state like a
+keycode — send only the press half and the compositor is left holding a key
+down, exactly as with `keyboard_key()` above.
+
+One `text_utf8()` call carries 1 to 254 bytes of UTF-8 — bytes, not
+characters — and raises `ValueError` outside that, because libei drops such
+text with only a log line. A frame carries one text, too. Send anything longer
+in pieces, each with its own `frame()`; no character needs more than four
+bytes, so 63 characters always fit:
+
+```python
+device.start_emulating()
+for start in range(0, len(text), 63):
+    device.text_utf8(text[start:start + 63]).frame()
+device.stop_emulating()
 ```
 
 This is the one path here that types text rather than pressing positions. It
@@ -222,15 +241,27 @@ release rather than a cancel. (`cancel()` itself needs libei 1.4.)
 ## Reading input instead of sending it
 
 Use `ei.Receiver` in place of `ei.Sender` — same connection dance, but events
-carry input *from* the compositor:
+carry input *from* the compositor. Nothing arrives until you bind a capability
+on the seat, exactly as when sending, and the loop has to keep running, since
+the input arrives whenever the user makes some:
 
 ```python
+import select
+from libei import ei
+
 receiver = ei.Receiver.create_for_fd(eis_fd, name="my-app")
-receiver.dispatch()
-for event in receiver.events:
-    if event.event_type is ei.EventType.POINTER_MOTION:
-        motion = event.pointer_event
-        print(motion.dx, motion.dy)
+connected = True
+while connected:
+    select.select([receiver.fd], [], [])
+    receiver.dispatch()
+    for event in receiver.events:
+        if event.event_type is ei.EventType.SEAT_ADDED:
+            event.seat.bind((ei.DeviceCapability.POINTER,))
+        elif event.event_type is ei.EventType.POINTER_MOTION:
+            motion = event.pointer_event
+            print(motion.dx, motion.dy)
+        elif event.event_type is ei.EventType.DISCONNECT:
+            connected = False
 ```
 
 Which getter goes with which event is fixed, and **each checks the event's

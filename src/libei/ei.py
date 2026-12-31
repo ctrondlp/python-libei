@@ -42,8 +42,9 @@ import dataclasses
 import enum
 import itertools
 import logging
+import operator
 import os
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from ctypes import byref, c_double, c_int, c_void_p
 from pathlib import Path
 from typing import IO, TypeVar
@@ -284,9 +285,13 @@ class EventType(enum.IntEnum):
 class DeviceCapability(enum.IntFlag):
     """Mirrors ``enum ei_device_capability`` from libei.h.
 
-    An :class:`enum.IntFlag` so callers can talk about sets of them, but
-    note that libei's own functions never take an OR'd mask -- see
-    :meth:`Seat.bind`, which passes one value per vararg.
+    An :class:`enum.IntFlag` so callers can talk about sets of them. libei's
+    own functions still never take an OR'd mask -- the variadic seat calls
+    read one value per vararg -- so :meth:`Seat.bind` and its siblings
+    decompose a composite such as ``POINTER | KEYBOARD`` into its members
+    before calling, and refuse (with :class:`ValueError`) a value carrying
+    bits that match no member here. See :func:`_individual_capabilities`
+    for why both halves of that matter.
     """
 
     POINTER = 1 << 0
@@ -301,6 +306,102 @@ class DeviceCapability(enum.IntFlag):
     # silent noop -- no error, no device.
     GESTURES = 1 << 7
     STYLUS = 1 << 8
+
+
+_Capability = TypeVar("_Capability", bound=enum.IntFlag)
+
+
+def _individual_capabilities(
+    capabilities: Iterable[_Capability], method: str, kind: type[_Capability]
+) -> tuple[_Capability, ...]:
+    """``capabilities`` decomposed into single-bit members of ``kind``, order kept.
+
+    ``kind`` is this module's :class:`DeviceCapability` or
+    :class:`libei.eis.DeviceCapability`: the server's two configure calls
+    take one value apiece rather than varargs, but switch on it the same
+    way.
+
+    The three variadic seat calls (:meth:`Seat.bind`,
+    :meth:`Seat.request_device`, :meth:`Seat.unbind`) hand one *individual*
+    capability per vararg to a C side that reads them with ``va_arg`` and
+    switches on each exact value. A composite such as
+    ``POINTER | KEYBOARD`` -- which :class:`DeviceCapability` being an
+    :class:`enum.IntFlag` makes the natural thing to write -- matches no
+    case in that switch, silently binds nothing, and leaves the caller
+    waiting forever for a DEVICE_ADDED that is never coming. Emptiness was
+    already refused for exactly that hang while the OR'd form slid through
+    unvalidated, so composites are taken apart here before they reach the
+    C call.
+
+    Decomposed by masking against the enum's declared members rather than
+    by iterating the value, because iterating an ``IntFlag`` *instance*
+    only arrived in Python 3.11 and this package supports 3.10. Bits that
+    match no member raise :class:`ValueError` naming them: silently
+    dropping them would send less than the caller asked for and recreate
+    the hang one bit at a time. A bare :class:`DeviceCapability` (not
+    wrapped in an iterable) is refused with :class:`TypeError` rather than
+    being iterated, because on 3.11+ that would quietly work while on 3.10
+    it would fail -- the same call has to mean the same thing on every
+    supported interpreter. Repeated members collapse to one vararg; libei
+    treats a duplicate as idempotent anyway, and sending it twice says
+    nothing the first did not.
+    """
+    # enum.Flag, not `kind`: ei and eis each define an identically named
+    # DeviceCapability, and a test harness driving both ends has both
+    # imported -- a bare member of the *sibling* module's enum would pass an
+    # isinstance against this one and fall into the iteration below, which
+    # is the exact 3.10-vs-3.11 divergence this guard exists to close.
+    if isinstance(capabilities, enum.Flag):
+        raise TypeError(
+            f"{method}() takes an iterable of capabilities, not a bare "
+            "DeviceCapability -- wrap it in a tuple, as in "
+            "(DeviceCapability.POINTER,)"
+        )
+    members: list[_Capability] = []
+    for value in capabilities:
+        # operator.index, not int(): int() would quietly accept a str or
+        # truncate a float, both of which the previous c_int() conversion
+        # refused with TypeError -- validation must not loosen typing.
+        remaining = operator.index(value)
+        for member in kind:
+            if remaining & member.value:
+                remaining &= ~member.value
+                if member not in members:
+                    members.append(member)
+        if remaining:
+            raise ValueError(
+                f"{method}() was given {value!r}, which carries bits "
+                f"{hex(remaining)} matching no DeviceCapability member -- "
+                "sent as-is they would match no case in libei's switch "
+                "and be silently dropped"
+            )
+    return tuple(members)
+
+
+# protocol.xml's bound on one `utf8` request. libei only logs a longer text,
+# or an empty one, and drops it.
+_MAX_TEXT_BYTES = 254
+
+
+def _encoded_text(text: str) -> bytes:
+    """``text`` as the UTF-8 one ``utf8`` request can carry, or ``ValueError``.
+
+    Not split here: the protocol allows one of these requests per frame, and
+    where a frame ends is the caller's to say.
+    """
+    data = text.encode("utf-8")
+    if not 1 <= len(data) <= _MAX_TEXT_BYTES:
+        raise ValueError(
+            f"text_utf8() sends 1 to {_MAX_TEXT_BYTES} bytes of UTF-8, not "
+            f"{len(data)} -- send longer text in pieces, each followed by its "
+            "own frame()"
+        )
+    if b"\0" in data:
+        raise ValueError(
+            "text_utf8() cannot send a NUL: the text travels as a C string, "
+            "so everything after it would be lost"
+        )
+    return data
 
 
 class DeviceType(enum.IntEnum):
@@ -648,7 +749,13 @@ class Device(CObject):
 
     @property
     def name(self) -> str:
-        """The device name assigned by the server."""
+        """The device name assigned by the server.
+
+        Never ``None``, unlike :attr:`Seat.name`: the device name event is
+        just as optional on the wire, but libei pre-fills ``unnamed
+        device`` at device creation -- checked in its source -- so the C
+        getter always has something to hand back.
+        """
         return _capi.libei.device_get_name(self).decode("utf-8")
 
     @property
@@ -783,11 +890,13 @@ class Device(CObject):
         needs -- the one path here that types *characters* rather than key
         positions. Requires libei 1.6 on both sides, and is silently
         ignored by a device without :attr:`DeviceCapability.TEXT`.
+
+        One call carries 1 to 254 bytes of UTF-8 and no NUL, and one frame
+        carries one call: anything else raises :class:`ValueError` here, or
+        is dropped by libei. Send longer text in pieces, each followed by
+        its own :meth:`frame`.
         """
-        # Encoded here and passed with an explicit length: the plain
-        # ei_device_text_utf8() takes a NUL-terminated string, which would
-        # silently truncate a str containing a NUL.
-        data = text.encode("utf-8")
+        data = _encoded_text(text)
         _capi.libei.device_text_utf8_with_length(self, data, len(data))
         return self
 
@@ -825,9 +934,19 @@ class Seat(CObject):
         return f"<Seat {self.name!r} {caps}>"
 
     @property
-    def name(self) -> str:
-        """The seat name assigned by the server."""
-        return _capi.libei.seat_get_name(self).decode("utf-8")
+    def name(self) -> str | None:
+        """The seat name the server assigned, or ``None`` if it never did.
+
+        The protocol's seat name event is optional ("This event is
+        optional", per upstream's protocol.xml) and libei fills in no
+        default for a seat, so against a server that skips it the C getter
+        answers NULL -- checked in libei's own source rather than assumed.
+        Devices differ: libei names every client-side device ``unnamed
+        device`` at creation, which is why :attr:`Device.name` stays a
+        plain ``str``.
+        """
+        raw = _capi.libei.seat_get_name(self)
+        return None if raw is None else raw.decode("utf-8")
 
     @property
     def capabilities(self) -> tuple[DeviceCapability, ...]:
@@ -840,22 +959,31 @@ class Seat(CObject):
         """Request these capabilities from the seat.
 
         The server responds by adding matching devices, surfacing as
-        DEVICE_ADDED events. Raises :class:`ValueError` if given no
-        capabilities: that would send nothing, and the caller would wait
-        for devices that are never coming.
+        DEVICE_ADDED events. An OR'd composite inside the tuple
+        (``(POINTER | KEYBOARD,)``) is decomposed into its members before
+        the variadic call -- see :func:`_individual_capabilities` for why
+        the C side cannot take the mask itself -- and a value carrying
+        bits that match no :class:`DeviceCapability` member raises
+        :class:`ValueError` naming them. Raises :class:`ValueError` too if
+        given nothing to bind (an empty tuple, or values that decompose to
+        no member at all): that would send nothing, and the caller would
+        wait for devices that are never coming.
         """
-        if not capabilities:
+        requested = _individual_capabilities(capabilities, "bind", DeviceCapability)
+        if not requested:
             raise ValueError(
                 "bind() needs at least one capability; binding an empty set "
                 "sends nothing and no DEVICE_ADDED event will ever arrive"
             )
         # ei_seat_bind_capabilities is variadic, one *individual* capability
         # value per vararg, sentinel-terminated -- the C side reads them
-        # with va_arg and switches on each exact value. Passing a single
-        # OR'd mask (e.g. POINTER|KEYBOARD) matches no case, silently binds
-        # nothing, and the caller hangs waiting for DEVICE_ADDED.
+        # with va_arg and switches on each exact value. A single OR'd mask
+        # (e.g. POINTER|KEYBOARD) matches no case, silently binds nothing,
+        # and the caller hangs waiting for DEVICE_ADDED -- which is why
+        # `_individual_capabilities` above has already taken any composite
+        # apart by the time this call is built.
         _capi.libei.seat_bind_capabilities(
-            self, *(c_int(c) for c in capabilities), c_int(0)
+            self, *(c_int(c) for c in requested), c_int(0)
         )
 
     def request_device(self, capabilities: tuple[DeviceCapability, ...]) -> None:
@@ -867,27 +995,34 @@ class Seat(CObject):
         whose capabilities differ, and it may not answer at all. Any
         device it does create arrives as a DEVICE_ADDED event.
 
-        Requires libei 1.6. Raises :class:`ValueError` if given no
-        capabilities, for the same reason as :meth:`bind`.
+        Requires libei 1.6. Composites are decomposed and unknown bits
+        refused exactly as in :meth:`bind`, and an empty request raises
+        :class:`ValueError` for the same reason.
         """
-        if not capabilities:
+        requested = _individual_capabilities(
+            capabilities, "request_device", DeviceCapability
+        )
+        if not requested:
             raise ValueError("request_device() needs at least one capability")
         # Variadic and sentinel-terminated, exactly like bind() above --
         # one capability per vararg, never an OR'd mask.
         _capi.libei.seat_request_device_with_capabilities(
-            self, *(c_int(c) for c in capabilities), c_int(0)
+            self, *(c_int(c) for c in requested), c_int(0)
         )
 
     def unbind(self, capabilities: tuple[DeviceCapability, ...]) -> None:
         """Release previously bound capabilities on this seat.
 
-        Raises :class:`ValueError` if given no capabilities, for the same
-        reason as :meth:`bind`.
+        Composites are decomposed and unknown bits refused exactly as in
+        :meth:`bind` -- an OR'd mask here would silently release nothing,
+        the quiet mirror image of bind's hang -- and an empty request
+        raises :class:`ValueError` for the same reason as there.
         """
-        if not capabilities:
+        released = _individual_capabilities(capabilities, "unbind", DeviceCapability)
+        if not released:
             raise ValueError("unbind() needs at least one capability")
         _capi.libei.seat_unbind_capabilities(
-            self, *(c_int(c) for c in capabilities), c_int(0)
+            self, *(c_int(c) for c in released), c_int(0)
         )
 
 

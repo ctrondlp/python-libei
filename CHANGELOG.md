@@ -5,6 +5,180 @@ All notable changes to python-libei are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.9.0] - 2026-12-31
+
+### Changed
+
+- **Breaking: `Seat.bind()`, `request_device()` and `unbind()` refuse a bare
+  `DeviceCapability` with `TypeError`.** `seat.bind(DeviceCapability.POINTER)`
+  worked on Python 3.11 and later, where an `IntFlag` value can be iterated,
+  and failed on 3.10, where it cannot. The same call now means the same thing
+  on every supported interpreter. Wrap the value in a tuple, as the
+  documentation always has: `seat.bind((DeviceCapability.POINTER,))`. The
+  server side follows the same rule, in `eis.Seat.configure_capabilities()`
+  and `eis.Device.configure()`. The refusal recognizes the *sibling*
+  module's identically named enum too — `ei`'s passed to an `eis` call or
+  the other way round, which a harness driving both ends can do — since a
+  guard checking only its own class would let the twin fall through into
+  the iteration being refused.
+
+- **`text_utf8()` raises `ValueError` for text libei cannot send.** libei takes
+  1 to 254 bytes of UTF-8 per call. It dropped an empty or longer text with only
+  a log line, and a NUL cut the text short without even that. All three now
+  raise, on the client and the server side. The recipes page shows how to send
+  longer text in pieces.
+
+### Fixed
+
+- **`Seat.bind()` decomposes an OR'd capability instead of hanging on it.**
+  `DeviceCapability` is an `enum.IntFlag`, so `bind((POINTER | KEYBOARD,))`
+  is the most natural thing the type invites — and the variadic C call
+  reads one individual value per vararg and switches on each exact one, so
+  that single composite matched no case, silently bound nothing, and left
+  the caller waiting forever for a DEVICE_ADDED that was never coming. The
+  in-code comment stated that measured consequence while the validation
+  checked only emptiness. Composites are now taken apart into their members
+  before the call — by masking against the enum's declared members, since
+  iterating an `IntFlag` instance only arrived in Python 3.11 and the floor
+  is 3.10 — and the same decomposition guards `request_device()` and
+  `unbind()`, whose composite would silently ask for or release nothing. A
+  value carrying bits that match no member raises `ValueError` naming them,
+  because dropping them would recreate the hang one bit at a time; and
+  `DeviceCapability(0)` — which sent as-is *is* the vararg sentinel, ending
+  the list before anything bound — decomposes to nothing and hits the
+  existing empty-set refusal.
+
+- **A malformed `CreateSession2` reply no longer strands the portal session
+  it created.** The reply was the last one still unpacked on faith: a
+  wrong-arity tuple raised a bare `ValueError` and a non-dict results a
+  bare `AttributeError`, both escaping the `except PortalError` the
+  troubleshooting page promises covers negotiation — the exact bug class
+  `_request` and `_portal_version` already document having fixed for their
+  replies. Worse, both escaped *before* the cleanup-guarded region, and the
+  call had already returned: a session existed inside xdg-desktop-portal
+  with nothing left holding anything to close it by. The reply is now
+  checked structurally and raises the family's `PortalProtocolError`, and
+  on any parse failure the session is closed first — addressed by the path
+  the portal spec derives from this side's own `session_handle_token`,
+  which is the one address that exists when the reply itself is unreadable.
+  The same derived-path close now covers a `CreateSession2` call whose
+  reply never arrives at all — a client-side timeout cancels only the
+  wait, never the call already sent, so the portal may well have created
+  the session — and the two v1 `CreateSession` paths raise the same
+  `PortalProtocolError` (still a `PortalError`) where they answered
+  approved but carried no usable `session_handle`.
+
+- **Server-side capability lists decompose an OR'd value too.**
+  `eis.Seat.configure_capabilities()` and `eis.Device.configure()` had the same
+  defect as `bind()`: a composite such as `POINTER | KEYBOARD` matched nothing
+  in the C call, so the seat or device was announced without either. Each
+  member is now announced on its own, and a bit that matches no member raises
+  `ValueError`.
+
+- **`eis.Event.seat_capabilities` answers for a `SEAT_DEVICE_REQUESTED`
+  event.** It raised `TypeError` for anything but a `SEAT_BIND`, although libei
+  carries the capabilities on both, so a server had no way to see what a client
+  had asked for.
+
+- **A capture session no longer loses what happens between two waits.**
+  `InputCaptureSession` listened for a signal only while a wait for it was
+  running, and D-Bus replays nothing to a late subscriber. A capture that began
+  or ended while the caller was doing something else was therefore lost, and the
+  next wait blocked — forever, on the default `timeout=None` — for a signal
+  that had already come. So did a wait on a session that had been closed in the
+  meantime. The session now listens for its whole life, from negotiation to
+  `close()`, and keeps the newest activation and the newest deactivation until
+  a wait takes them. `disable()` and `set_pointer_barriers()`, which stop
+  capture until the next `enable()`, forget an activation no wait has taken —
+  also when the call itself times out or is denied, since the portal may
+  have acted on it all the same, and a stale activation kept through that
+  would be served after the next `enable()` as if the new state had
+  triggered it. A malformed payload is still kept for the next wait to
+  raise as `PortalProtocolError`, but it no longer *displaces* a
+  deliverable one nobody has taken yet. A wait that finds the session over
+  raises `PortalSessionClosedError` at once. And the whole-life
+  subscriptions end with the session even when nobody calls `close()`: a
+  finalizer removes them when an abandoned session is garbage-collected,
+  where they used to stay registered on GLib's shared bus connection —
+  dispatching every later capture signal into dead closures and counting
+  against dbus-daemon's per-connection match-rule quota — for the life of
+  the process.
+
+- **A capture wait ends when the session does, whatever ended it.** Calling
+  `close()` from a GLib callback during a wait, or the portal process dying,
+  left the wait blocked for good, because neither sends a `Closed` signal. Both
+  now raise `PortalSessionClosedError`.
+
+- **A portal request that goes unanswered is withdrawn.** When `negotiate()`
+  timed out, or was interrupted with Ctrl-C, the request stayed open inside the
+  portal, so its consent dialog stayed on screen for a program that had stopped
+  listening. The request is now closed, which takes the dialog with it. The
+  withdrawal is sent with `NO_AUTO_START` — it goes to the portal's
+  well-known name, and a plain call would D-Bus-activate a portal that had
+  died just to deliver a Close to a request the dead one took with it — and
+  is not sent at all when the method call itself failed outright
+  (`ServiceUnknown` and friends), where no request was ever created.
+
+- **`restore_token` is validated before it is stored.** It was the one
+  portal-supplied value still kept unchecked, into attributes annotated
+  `str | None` and documented as the thing a caller stores and hands back
+  on the next negotiation — so a non-string either crashed that later run,
+  packing the `s` variant, or quietly poisoned the caller's token store. A
+  non-string, non-absent value now raises `PortalProtocolError` naming the
+  field, on both the RemoteDesktop and InputCapture paths, from inside the
+  regions whose failures close the approved session.
+
+- **`eis.Client.name` and `ei.Seat.name` answer `None` instead of crashing
+  on a nameless peer.** The handshake client name and the seat name event
+  are both optional in the EI protocol, and neither side's library fills a
+  default in — checked in upstream's source rather than assumed — so a
+  foreign client that never announced a name, or a server that never named
+  its seat, made the unconditional `.decode()` raise `AttributeError`, out
+  of `repr()` of all places. Both getters now return `None` and say so in
+  their type hints. The device getters stay plain `str` deliberately: libei
+  and libeis each pre-fill `unnamed device` at creation, so NULL is
+  unreachable there — the same source check, with the opposite answer.
+
+- **The `libei.eis` module docstring example now actually runs.** It
+  iterated `server.events` without ever calling `dispatch()` — the
+  package's own documented first trap, the one the troubleshooting
+  checklist opens with — so its loop body executed exactly zero times. The
+  identical rot in `ei`'s example had been fixed and guarded by the suite
+  while `eis`'s kept shipping broken, because the guard covered the README
+  and `ei` only. The example now pumps `dispatch()` in the loop shape the
+  recipes page teaches, and the suite both executes it against the real
+  libraries and checks the dispatch-before-drain property as text where
+  the libraries are absent, so neither module's example can rot silently
+  again.
+
+- **The documentation matches the code it describes again, in the places a
+  reader acts on.** The README's requirements and the install page's Debian
+  row now say that Debian 13 ships libei 1.3.901, one of the two releases
+  `Sender`/`Receiver` creation refuses. The README, `CONTRIBUTING.md` and
+  `verification.md` now list all four releases the weekly `libei-floor` job
+  builds from source: 1.0.0, 1.1.0, 1.3.901 and 1.4.0. The
+  install page no longer claims a missing *library* raises an error naming
+  the wanted symbol — the loader names the library; the symbol appears only
+  when a library loaded but is too old. `RemoteDesktopSession.close()`'s
+  docstring no longer contradicts itself about the `ei.Sender`: a claimed
+  fd is left alone, but closing the portal session ends the EIS connection
+  the Sender talks over. The troubleshooting exception table's
+  `PortalVersionError` and `PortalDeniedError` rows predate InputCapture
+  and were written as closed lists; both now describe the raising condition
+  by shape so the next method cannot date them, and the
+  `PortalSessionClosedError` and `PortalProtocolError` rows cover the two
+  fixes above. And the recipes page's
+  `text_keysym` snippet sent only the press half of a press/release pair,
+  leaving the compositor holding a key down — it now releases what it
+  presses, the way the keycode examples always did. The receiver recipe could
+  not receive anything: it read events once, before any could have arrived,
+  and never bound a capability. It is now a working loop, and the suite runs
+  it. The first program in `getting-started.md` waited forever if the
+  compositor offered no pointer or hung up; it now raises. And
+  `CONTRIBUTING.md`'s recipe for testing against an old libei ran `pytest` from
+  libei's own checkout, not this one. `Eis.create_for_socket()` now says
+  that it cannot work on FreeBSD, where libeis's own setup call is refused.
+
 ## [0.8.6] - 2026-12-17
 
 ### Added

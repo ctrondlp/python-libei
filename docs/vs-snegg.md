@@ -77,7 +77,9 @@ mechanism ended up shaped the way they did.
   object), the `*_ref()`/`*_unref()` pairs `CObject` owns, the
   logging-context accessors, `*_event_type_to_string()`, the
   NUL-terminated `*_device_text_utf8()` (the `_with_length` form is bound
-  instead, so a str containing a NUL isn't silently truncated), and the
+  instead -- though libei still marshals the text as a C string, so
+  `text_utf8()` refuses a str containing a NUL with `ValueError` rather than
+  letting it truncate), and the
   seat, keymap and client `*_get_context()` accessors. (The two *device*
   variants are bound and used internally by `frame()`, but none of the
   family is ever surfaced: a context is only ever created by its own

@@ -36,12 +36,14 @@ pip install .                    # or: pip install -e '.[dev]' to develop
 Nothing on PyPI provides these and `pip` cannot install them. The package
 still imports without them — they are loaded on first *use*, not at import
 (see `src/libei/_capi/loader.py`) — but every call then raises
-`LibraryNotFoundError` naming the symbol it wanted.
+`LibraryNotFoundError` naming the library it could not load. (The error
+names a *symbol* only in the other case: a library that did load but is too
+old to export the function — the per-feature situation in §4.)
 
 | Distribution | Install |
 | --- | --- |
 | Fedora | `sudo dnf install libei libeis liboeffis` |
-| Debian, Ubuntu | `sudo apt install libei1 libeis1 liboeffis1` |
+| Debian, Ubuntu | `sudo apt install libei1 libeis1 liboeffis1` — but note that Debian 13 (trixie) ships libei 1.3.901, one of the two releases `Sender`/`Receiver` creation refuses once it recognizes the version; why, and the override, are in [troubleshooting.md](troubleshooting.md#runtimeerror-saying-this-libei-segfaults-on-a-teardown), and §3 below shows how to ask before constructing anything |
 | FreeBSD | `sudo pkg install libei` — the `x11/libei` port, which supplies all three sonames including `liboeffis` |
 
 Those three are the families whose names have actually been checked: Fedora

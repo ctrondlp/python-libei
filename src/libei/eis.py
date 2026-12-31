@@ -6,18 +6,32 @@ client connections, advertises seats and devices, and receives the events an
 what a test harness for this package's own ``ei`` module drives instead of
 a real compositor.
 
-Typical usage (accepting one client via the fd backend)::
+Typical usage (accepting one client via the fd backend). Note the
+``dispatch()`` call, for the same reason as on the client side:
+:attr:`Eis.events` drains only what is already queued, so a loop that
+never dispatches reads an empty queue forever. The client here lives in the
+same process, so the loop runs it too: the handshake needs both ends to
+dispatch and to read their events::
 
     server = Eis.create_for_fd()
     client_fd = server.add_client()
     sender = ei.Sender.create_for_fd(client_fd, name="some-client")
 
-    for event in server.events:
-        if event.event_type is EventType.CLIENT_CONNECT:
-            event.client.connect()
-            seat = event.client.new_seat("default")
-            seat.configure_capabilities([DeviceCapability.POINTER])
-            seat.add()
+    seat = None
+    while seat is None:
+        server.dispatch()
+        for event in server.events:
+            if event.event_type is EventType.CLIENT_CONNECT:
+                event.client.connect()
+                seat = event.client.new_seat("default")
+                seat.configure_capabilities((DeviceCapability.POINTER,))
+                seat.add()
+        sender.dispatch()
+        for _event in sender.events:
+            pass
+
+A real server should ``select()`` on :attr:`Eis.fd` rather than spinning;
+see docs/recipes.md for that form, continued through SEAT_BIND to a device.
 """
 
 from __future__ import annotations
@@ -36,7 +50,7 @@ from . import _capi
 from ._capi.libei import log_handler_t
 from ._capi.loader import LibraryNotFoundError
 from ._cobject import CObject
-from .ei import _next_emulating_sequence
+from .ei import _encoded_text, _individual_capabilities, _next_emulating_sequence
 
 logger = logging.getLogger("libei.eis")
 
@@ -471,12 +485,16 @@ class Device(CObject):
         regions: tuple[ConfigureRegion, ...] = (),
     ) -> Device:
         """Set the device's properties. Call before :meth:`add`."""
+        # First, so that a refused value leaves the device untouched.
+        announced = _individual_capabilities(
+            capabilities, "configure", DeviceCapability
+        )
         if name is not None:
             _capi.libeis.device_configure_name(self, name.encode("utf-8"))
         _capi.libeis.device_configure_type(self, device_type)
         if size is not None:
             _capi.libeis.device_configure_size(self, size[0], size[1])
-        for cap in capabilities:
+        for cap in announced:
             _capi.libeis.device_configure_capability(self, cap)
         for region in regions:
             pointer = _capi.libeis.device_new_region(self)
@@ -515,7 +533,12 @@ class Device(CObject):
 
     @property
     def name(self) -> str:
-        """The device name set via :meth:`configure`."""
+        """The device name set via :meth:`configure`.
+
+        Never ``None`` even before a name is configured: libeis pre-fills
+        ``unnamed device`` at device creation -- checked in its source --
+        unlike :attr:`Client.name`, which really can be NULL.
+        """
         return _capi.libeis.device_get_name(self).decode("utf-8")
 
     @property
@@ -672,12 +695,11 @@ class Device(CObject):
     def text_utf8(self, text: str) -> Device:
         """Send text to the client, for a device with the TEXT capability.
 
-        Requires libei 1.6 on both sides.
+        Requires libei 1.6 on both sides. Limited as
+        :meth:`libei.ei.Device.text_utf8` is, and raises the same
+        :class:`ValueError`.
         """
-        # Encoded and passed with an explicit length: the plain
-        # eis_device_text_utf8() takes a NUL-terminated string, which
-        # would silently truncate a str containing a NUL.
-        data = text.encode("utf-8")
+        data = _encoded_text(text)
         _capi.libeis.device_text_utf8_with_length(self, data, len(data))
         return self
 
@@ -739,7 +761,9 @@ class Seat(CObject):
         self, capabilities: tuple[DeviceCapability, ...]
     ) -> Seat:
         """Declare which capabilities this seat offers. Call before add()."""
-        for cap in capabilities:
+        for cap in _individual_capabilities(
+            capabilities, "configure_capabilities", DeviceCapability
+        ):
             _capi.libeis.seat_configure_capability(self, cap)
         return self
 
@@ -783,9 +807,19 @@ class Client(CObject):
         return bool(_capi.libeis.client_is_sender(self))
 
     @property
-    def name(self) -> str:
-        """The name the client announced for itself."""
-        return _capi.libeis.client_get_name(self).decode("utf-8")
+    def name(self) -> str | None:
+        """The name the client announced for itself, or ``None``.
+
+        The handshake name is optional in the EI protocol, and libeis
+        stores a straight ``strdup`` of whatever arrived -- checked in its
+        source -- so a foreign client that never announced one reads back
+        as NULL here. This package's own clients always carry a name
+        (:meth:`libei.ei.Sender.create_for_fd` and its siblings fill in
+        ``unnamed`` when the caller gives none), so ``None`` means a
+        client built on some other binding, or on the C library directly.
+        """
+        raw = _capi.libeis.client_get_name(self)
+        return None if raw is None else raw.decode("utf-8")
 
     @property
     def pid(self) -> int:
@@ -934,8 +968,14 @@ class Event(CObject):
 
     @property
     def seat_capabilities(self) -> tuple[DeviceCapability, ...]:
-        """Capabilities the client requested, for a SEAT_BIND event."""
-        self._require("seat_capabilities", EventType.SEAT_BIND)
+        """The capabilities the client asked for.
+
+        For a SEAT_BIND event, everything it wants from the seat. For a
+        SEAT_DEVICE_REQUESTED one, what the additional device should have.
+        """
+        self._require(
+            "seat_capabilities", EventType.SEAT_BIND, EventType.SEAT_DEVICE_REQUESTED
+        )
         return tuple(
             c
             for c in DeviceCapability
@@ -1269,6 +1309,10 @@ class Eis(CObject):
         As a compositor would (this is the path a real
         ``ei_setup_backend_socket()`` client connects to). See
         :meth:`create_for_fd` on ``flags``.
+
+        On FreeBSD this raises :class:`Error` with ``EINVAL``: libeis sets the
+        socket's mode with ``fchmod()``, which FreeBSD refuses for a socket.
+        Use :meth:`create_for_fd` there.
         """
         server = cls(cls._new())
         for flag in flags:

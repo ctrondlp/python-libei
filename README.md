@@ -135,7 +135,7 @@ and why, is in
 
 ## Status
 
-Beta (`0.8.6`), published on [PyPI](https://pypi.org/project/python-libei/)
+Beta (`0.9.0`), published on [PyPI](https://pypi.org/project/python-libei/)
 since `0.1.0`, and **the API is not frozen** — expect renames before 1.0.
 
 The injection path is exercised end to end against the real libraries by the
@@ -152,8 +152,9 @@ far is Linux/GNOME: on FreeBSD the injection path has the full suite green,
 while the portal paths await a hand run against a desktop there.
 Development is against libei
 1.6.0; CI runs the suite against Ubuntu's 1.2.1, and a weekly `libei-floor`
-job builds 1.0.0 and 1.1.0 from source and runs the suite against each — so
-the declared floor is exercised on a real old build rather than asserted.
+job builds 1.0.0, 1.1.0, 1.3.901 and 1.4.0 from source and runs the suite
+against each — the declared floor exercised on a real old build rather than
+asserted, and the two refused releases exercised refusing.
 
 Exactly what was run, when, and against which versions:
 [docs/developers/verification.md](docs/developers/verification.md).
@@ -218,15 +219,24 @@ with the rest of the API, names may still change before 1.0.
 - libei 1.0.0 or newer for the core: connecting, binding a seat, and
   sending pointer, button, keyboard, scroll and touch input all use symbols
   that have existed with a stable signature since 1.0.0, and upstream keeps
-  API/ABI back-compatible within the 1.x series. The suite has been run
+  API/ABI back-compatible within the 1.x series. The one exception is the
+  **1.3.901/1.4.0** pair, whose teardown can segfault the process:
+  `Sender`/`Receiver` creation refuses those two outright — and Debian 13
+  (trixie) ships 1.3.901 — with the refusal, its reasoning and the override
+  environment variable documented in
+  [docs/troubleshooting.md](docs/troubleshooting.md#runtimeerror-saying-this-libei-segfaults-on-a-teardown)
+  and probed without an exception per
+  [docs/install.md §3](docs/install.md#3-checking-what-you-have). The version
+  comes from the library's file name; where that cannot be read, nothing is
+  refused and an affected libei can still crash. The suite has been run
   against 1.2.1 (Ubuntu 24.04, in CI) and 1.6.0 -- the latter on Fedora 44 and
   45 and FreeBSD 15, where the injection path passes the full suite with
   nothing skipped. Every binding's name, argument types and return type, and
   every enum value, is also checked against the upstream headers of 1.0.0,
-  1.2.1, 1.4.0, 1.5.0 and 1.6.0 (`tests/test_abi.py`). 1.0.0 and 1.1.0
-  additionally get the whole suite run against them from source by CI's
-  weekly `libei-floor` job; the header check is the only coverage 1.4.0 and
-  1.5.0 have had.
+  1.2.1, 1.4.0, 1.5.0 and 1.6.0 (`tests/test_abi.py`). 1.0.0, 1.1.0, 1.3.901
+  and 1.4.0 additionally get the whole suite run against them from source by
+  CI's weekly `libei-floor` job — the refused pair proving they are refused;
+  the header check is the only coverage 1.5.0 has had.
 
   Newer libei buys you more, per feature:
 
@@ -307,13 +317,19 @@ what you're building, use `libei.portal` instead —
 
 ```python
 import select
+import time
+
 from libei import ei, oeffis
 
 # 1. Ask the portal for permission. The user sees a consent dialog.
+# The deadline is set before the loop, not per wait: a timeout handed to
+# select() afresh each pass is restarted by any event that is not the one
+# being waited for, so a steady trickle of others would wait for ever.
 session = oeffis.Oeffis.create(devices=oeffis.DeviceType.POINTER)
+deadline = time.monotonic() + 30
 while True:
-    ready, _, _ = select.select([session.fd], [], [], 30)
-    if not ready:
+    left = deadline - time.monotonic()
+    if left <= 0 or not select.select([session.fd], [], [], left)[0]:
         raise TimeoutError("portal request timed out")
     if session.dispatch():
         break  # session.eis_fd is now valid
@@ -323,14 +339,19 @@ sender = ei.Sender.create_for_fd(session.eis_fd, name="my-app")
 
 # 3. Ask for a pointer, and wait for the compositor to hand one over.
 device = None
+deadline = time.monotonic() + 30
 while device is None:
-    select.select([sender.fd], [], [], 5)
+    left = deadline - time.monotonic()
+    if left <= 0 or not select.select([sender.fd], [], [], left)[0]:
+        raise TimeoutError("the compositor offered no pointer")
     sender.dispatch()  # events stays empty until dispatch() reads the socket
     for event in sender.events:
         if event.event_type is ei.EventType.SEAT_ADDED:
             event.seat.bind((ei.DeviceCapability.POINTER,))
         elif event.event_type is ei.EventType.DEVICE_RESUMED:
             device = event.device
+        elif event.event_type is ei.EventType.DISCONNECT:
+            raise ConnectionError("the compositor closed the connection")
 
 # 4. Send input.
 device.start_emulating().pointer_motion(5, 0).frame().stop_emulating()
@@ -351,6 +372,10 @@ Every burst of input is wrapped in `start_emulating()` … `frame()` …
 `stop_emulating()`. `frame()` is what actually commits the queued events as one
 logical hardware event; without it nothing is delivered. Each method returns
 the device, so they chain.
+
+The quick start bound only `POINTER`, which covers the first example here. The
+others need `BUTTON`, `KEYBOARD` or `SCROLL` in the seat's `bind()`, and the
+keyboard one also needs `DeviceType.KEYBOARD` in the portal's `devices=`.
 
 ```python
 # Move the pointer 10px right, 5px down

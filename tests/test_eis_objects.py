@@ -154,6 +154,57 @@ def test_device_configure_sets_name_type_size_and_capabilities(
     assert ("capability", eis.DeviceCapability.POINTER) in calls
 
 
+def test_configuring_an_ord_composite_announces_each_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # libeis switches on each exact value, so an OR'd pair matched no case and
+    # the seat or device was offered to the client with no capability at all.
+    configured: list[tuple[str, eis.DeviceCapability]] = []
+    monkeypatch.setattr(_capi.libeis, "device_configure_type", lambda p, t: None)
+    for kind in ("device", "seat"):
+        monkeypatch.setattr(
+            _capi.libeis,
+            f"{kind}_configure_capability",
+            lambda p, cap, kind=kind: configured.append((kind, cap)),
+        )
+    device, seat = eis.Device.wrap(0x1), eis.Seat.wrap(0x2)
+    assert device is not None
+    assert seat is not None
+    pointer, keyboard = eis.DeviceCapability.POINTER, eis.DeviceCapability.KEYBOARD
+
+    device.configure(capabilities=(pointer | keyboard,))
+    seat.configure_capabilities((pointer | keyboard,))
+    assert configured == [
+        ("device", pointer),
+        ("device", keyboard),
+        ("seat", pointer),
+        ("seat", keyboard),
+    ]
+
+    with pytest.raises(TypeError, match=r"configure\(\) takes an iterable"):
+        device.configure(capabilities=pointer)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="0x8000"):
+        seat.configure_capabilities((eis.DeviceCapability(0x8000),))
+    assert len(configured) == 4
+
+
+@pytest.mark.parametrize(
+    "event_type", [eis.EventType.SEAT_BIND, eis.EventType.SEAT_DEVICE_REQUESTED]
+)
+def test_seat_capabilities_answers_for_a_bind_and_a_device_request(
+    event_type: eis.EventType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_capi.libeis, "event_get_type", lambda p: event_type)
+    monkeypatch.setattr(
+        _capi.libeis,
+        "event_seat_has_capability",
+        lambda p, cap: cap == eis.DeviceCapability.SCROLL,
+    )
+    event = eis.Event.wrap(0x1)
+    assert event is not None
+    assert event.seat_capabilities == (eis.DeviceCapability.SCROLL,)
+
+
 def test_device_configure_adds_a_region(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[object, ...]] = []
     # configure() always calls device_configure_type(), regardless of which
@@ -218,6 +269,27 @@ def test_client_new_seat_encodes_name_and_wraps_result(
     assert captured["name"] == b"default"
     assert seat is not None
     assert seat._as_parameter_ == 0x99
+
+
+def test_client_name_is_none_for_a_client_that_never_announced_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The handshake name is optional in the protocol, and libeis stores a
+    # straight strdup of whatever arrived (checked in its source) -- so a
+    # foreign client that never sent one reads back as NULL, which the old
+    # unconditional .decode() turned into AttributeError out of repr().
+    # This package's own clients cannot trigger it: ei's create_for_fd and
+    # siblings force "unnamed" -- which is exactly why only a fake can
+    # exercise the NULL here.
+    monkeypatch.setattr(_capi.libeis, "client_get_name", lambda p: None)
+    monkeypatch.setattr(_capi.libeis, "client_is_sender", lambda p: True)
+    client = eis.Client.wrap(0x1)
+    assert client is not None
+    assert client.name is None
+    assert "None" in repr(client)
+    # A named client still decodes; the guard changes nothing for it.
+    monkeypatch.setattr(_capi.libeis, "client_get_name", lambda p: b"some-client")
+    assert client.name == "some-client"
 
 
 def test_keymap_fd_dups_so_it_can_be_closed_independently(
@@ -355,6 +427,15 @@ def test_touch_up_event_carries_the_cancel_flag(
     event = eis.Event.wrap(0x1)
     assert event is not None
     assert event.touch_up_event == eis.TouchUpEvent(touchid=3, is_cancel=False)
+
+
+@pytest.mark.parametrize("text", ["", "a" * 255, "a\0b"])
+def test_text_utf8_refuses_what_libeis_would_drop(text: str) -> None:
+    # The rule is ei's; see test_text_utf8_refuses_what_libei_would_drop.
+    device = eis.Device.wrap(0x1)
+    assert device is not None
+    with pytest.raises(ValueError, match="text_utf8"):
+        device.text_utf8(text)
 
 
 def test_text_events_decode(monkeypatch: pytest.MonkeyPatch) -> None:

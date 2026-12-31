@@ -77,6 +77,7 @@ import logging
 import os
 import time
 import uuid
+import weakref
 from typing import Any, NamedTuple
 
 from .oeffis import DeviceType
@@ -160,9 +161,11 @@ class PortalTimeoutError(PortalError):
     """A portal request did not answer within the timeout.
 
     Distinct from a decline: the portal accepted the call and then never
-    sent its ``Response`` signal. Most often the consent dialog is simply
-    still waiting for a user, so raise the timeout rather than treating
-    this as a failure if that is expected.
+    sent its ``Response`` signal. Most often the consent dialog was simply
+    still waiting for a user, so allow a longer ``timeout`` where that is
+    expected. The unanswered request is withdrawn, dialog included, so a
+    retry has to ask again. A wait for a capture signal raises this too,
+    and there the session is untouched: wait again.
     """
 
     def __init__(self, step: str, timeout: float) -> None:
@@ -173,11 +176,17 @@ class PortalTimeoutError(PortalError):
 
 
 class PortalDeniedError(PortalError):
-    """``CreateSession``, ``SelectDevices`` or ``Start`` was not approved.
+    """A Request-shaped portal step answered with a non-zero response code.
 
     Covers both an explicit user decline and any other non-zero portal
     response code -- the portal spec does not guarantee a code means
     "the user said no" versus some other failure, so this does not either.
+    Any step that goes through a ``Request`` on either portal can raise
+    it, the consent-dialog steps and the quiet post-negotiation ones
+    (``GetZones``, ``SetPointerBarriers``) alike; ``step`` names which.
+    This docstring used to enumerate three RemoteDesktop methods, which
+    silently went stale the day InputCapture was added -- described by
+    shape now, so the next method cannot date it.
     """
 
     def __init__(self, step: str, message: str | None = None) -> None:
@@ -216,6 +225,10 @@ class PortalProtocolError(PortalError):
     to the session signals. ``step`` is then the method name, matching the
     sibling errors raised from the same call.
 
+    ``CreateSession2``'s direct reply and the ``restore_token`` in
+    ``Start``'s results are checked the same way, and either one failing
+    closes the session before this is raised.
+
     :func:`_call_for_fd` -- both portals' ``ConnectToEIS``, whose reply is
     an *index* into a separate out fd list -- raises it for
     the three ways that pair can disagree: no fd list attached at all
@@ -244,12 +257,16 @@ class PortalProtocolError(PortalError):
 
 
 class PortalSessionClosedError(PortalError):
-    """The portal session ended while something was still waiting on it.
+    """The portal session ended, so what was waited for can never arrive.
+
+    Raised by a wait the closure interrupts, and by any wait started after
+    it: the session records the closure whenever it happens.
 
     The ``org.freedesktop.portal.Session`` interface emits ``Closed`` when
     the compositor or the portal ends a session from its side -- a
-    compositor restart, the portal process dying, a session revoked from a
-    settings panel. Distinct from :class:`PortalTimeoutError` (the session
+    compositor restart, a session revoked from a settings panel. A portal
+    process that died, and the caller's own ``close()``, end one just as
+    finally. Distinct from :class:`PortalTimeoutError` (the session
     is fine, the signal just has not come) and from
     :class:`PortalDeniedError` (a request was answered, negatively): here
     there is no session left to answer anything, so the wait that raised
@@ -258,10 +275,7 @@ class PortalSessionClosedError(PortalError):
 
     def __init__(self, step: str) -> None:
         """Name what was being waited for when the session went away."""
-        super().__init__(
-            f"the portal session was closed while waiting for {step}; "
-            "the compositor or portal ended it from its side"
-        )
+        super().__init__(f"the portal session has ended, so {step} can never arrive")
         self.step = step
 
 
@@ -387,6 +401,40 @@ def _call_sync(
         raise PortalError(f"{method} failed on the D-Bus: {exc}") from exc
 
 
+def _unsubscribe_leftovers(connection: Any, subscriptions: list[Any]) -> None:
+    """Drop whatever subscriptions ``close()`` never removed.
+
+    The body of an ``InputCaptureSession``'s ``weakref.finalize``: it runs
+    when a session is garbage-collected without ``close()``, and at
+    interpreter exit for one still alive then. Errors are swallowed because
+    both of those moments can find the bus connection already torn down,
+    and there is nobody left to report to.
+    """
+    while subscriptions:
+        subscription = subscriptions.pop()
+        try:
+            connection.signal_unsubscribe(subscription)
+        except Exception:  # noqa: BLE001 - shutdown-time cleanup, see above
+            return
+
+
+def _derived_session_path(connection: Any, session_handle_token: str) -> str:
+    """Where the spec says a session created with this token lives.
+
+    ``/org/freedesktop/portal/desktop/session/SENDER/TOKEN``, the same
+    construction `_request` relies on for request paths. It is the one
+    address a caller holds that does not come out of the reply, so it is
+    what the three ``CreateSession`` paths close by when a reply arrives
+    approved but unreadable -- the case where the *returned* handle is by
+    definition unavailable.
+    """
+    escaped_sender = connection.get_unique_name()[1:].replace(".", "_")
+    return (
+        f"/org/freedesktop/portal/desktop/session/"
+        f"{escaped_sender}/{session_handle_token}"
+    )
+
+
 def _close_session(
     connection: Any,
     Gio: Any,
@@ -436,6 +484,47 @@ def _returned_handle(reply: Any) -> str | None:
         if isinstance(handle, str):
             return handle
     return None
+
+
+def _release_request(
+    connection: Any,
+    Gio: Any,
+    busname: str,
+    handle: str,
+    subscriptions: list[Any],
+    *,
+    withdraw: bool,
+) -> None:
+    """Drop a `_request`'s subscriptions, and withdraw it if unanswered.
+
+    `withdraw` is True only for a request that was *accepted but never
+    answered* -- timed out, or interrupted by Ctrl-C. Such a request is
+    still live in the portal and its consent dialog still on screen, where
+    approving it would grant input to a caller that has stopped listening;
+    `Request.Close()` takes both away. Sent without waiting for a reply,
+    because the caller's timeout has already been spent and the portal may
+    be what is stuck -- and with ``NO_AUTO_START``, because it is addressed
+    to the portal's well-known name: a plain call would D-Bus-activate
+    (respawn) a portal that has died, just to deliver a Close to a request
+    the dead one took with it. A call that *failed outright*
+    (``ServiceUnknown`` and friends) created no request at all, so there is
+    nothing to close and `withdraw` is False.
+    """
+    for subscription in subscriptions:
+        connection.signal_unsubscribe(subscription)
+    if withdraw:
+        connection.call(
+            busname,
+            handle,
+            _REQUEST_INTERFACE,
+            "Close",
+            None,
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            -1,
+            None,
+            None,
+        )
 
 
 def _request(
@@ -511,18 +600,17 @@ def _request(
     # because it timed out" has to be recorded, not deduced.
     timed_out = False
     # Distinct from `timed_out`: whether `on_timeout` ran at all, either
-    # path -- the flag the cleanup below keys "already removed?" on. See
-    # the matching pair in `_wait_for_signal`.
+    # path -- the flag the cleanup below keys "already removed?" on.
     timeout_fired = False
 
     def _settled() -> bool:
         """Whether some terminal outcome has already been recorded.
 
-        Same role as in `_wait_for_signal`: GLib dispatches every source
-        ready in one main-context iteration regardless of an earlier
-        ``loop.quit()``, so a Response and the deadline can both fire in
-        the same poll -- the first recorded outcome wins, and a delivered
-        reply is never dropped for a timeout (or vice versa).
+        GLib dispatches every source ready in one main-context iteration
+        regardless of an earlier ``loop.quit()``, so a Response and the
+        deadline can both fire in the same poll -- the first recorded
+        outcome wins, and a delivered reply is never dropped for a timeout
+        (or vice versa).
         """
         return bool(result) or bool(malformed) or timed_out
 
@@ -545,8 +633,8 @@ def _request(
         # the loop running until the full timeout, misreported as
         # PortalTimeoutError; a non-dict `results` let through instead
         # crashed the caller's `.get()` with a raw AttributeError past
-        # `except PortalError`. Same hardening `_wait_for_signal` applies
-        # to the signals it waits on.
+        # `except PortalError`. `_wait_for_signal` raises after its loop
+        # for the same reason.
         if (
             not isinstance(args, tuple)
             or len(args) != 2
@@ -565,8 +653,7 @@ def _request(
         nonlocal timed_out, timeout_fired
         # Set first, before the early return: GLib removes the source the
         # moment this returns False (which both paths do), so the finally
-        # block keys "already removed" on this, not on `timed_out` -- see
-        # the same dance in `_wait_for_signal`.
+        # block keys "already removed" on this, not on `timed_out`.
         timeout_fired = True
         if _settled():
             # A Response delivered in the same poll as the deadline has
@@ -592,28 +679,40 @@ def _request(
         )
 
     subscribe(expected_path)
+    # Until the call returns one, the path the token gives: a call that timed
+    # out may have been taken by the portal all the same.
+    handle = expected_path
+    # Distinguishes "accepted but unanswered" (a timeout -- the request is
+    # live in the portal and Request.Close below is what takes its dialog
+    # down) from "the call itself failed" (ServiceUnknown, AccessDenied --
+    # no request object was ever created, so there is nothing to close).
+    call_failed = False
     try:
         parameters = GLib.Variant(signature, (*leading_args, options, *trailing_args))
-        reply = _call_sync(
-            connection,
-            Gio,
-            GLib,
-            busname,
-            _OBJECT_PATH,
-            interface,
-            method,
-            parameters,
-            None,
-            _msec_until(deadline),
-        )
+        try:
+            reply = _call_sync(
+                connection,
+                Gio,
+                GLib,
+                busname,
+                _OBJECT_PATH,
+                interface,
+                method,
+                parameters,
+                None,
+                _msec_until(deadline),
+            )
+        except PortalError as exc:
+            call_failed = not isinstance(exc, PortalTimeoutError)
+            raise
         # The spec says the handle the call returns matches the path derived
         # from our own handle_token, but a portal is free to hand back
         # something else -- and some do. Listening on both is strictly safer
         # than trusting either alone: watching only the derived path means a
         # Response delivered to the returned handle is never seen, and the
         # wait below then runs out the full timeout for no reason.
-        handle = _returned_handle(reply)
-        if handle is not None and handle != expected_path:
+        handle = _returned_handle(reply) or expected_path
+        if handle != expected_path:
             subscribe(handle)
         # `if not _settled()` because a synchronous answer (a fast
         # non-interactive Response, or a test double) can arrive during the
@@ -643,11 +742,16 @@ def _request(
                 if not timeout_fired:
                     GLib.source_remove(timeout_source)
     finally:
-        for subscription in subscriptions:
-            connection.signal_unsubscribe(subscription)
-    # Mirrors `_signal_outcome`: only one of these is ever set (every
-    # callback checks `_settled()` first), so the order here only decides
-    # between genuinely simultaneous dispatches.
+        _release_request(
+            connection,
+            Gio,
+            busname,
+            handle,
+            subscriptions,
+            withdraw=not result and not malformed and not call_failed,
+        )
+    # Only one of these is ever set: every callback checks `_settled()`
+    # first.
     if malformed:
         raise PortalProtocolError(
             method,
@@ -901,9 +1005,12 @@ class RemoteDesktopSession:
         revoked the grant), and there is nothing a caller could usefully do
         about it during cleanup either way.
 
-        Note that this does *not* disturb an `ei.Sender` already built on
-        the fd -- closing the portal session is what tears the EIS
-        connection down, so do it when finished injecting, not before.
+        An `ei.Sender` already built on the fd keeps its file descriptor --
+        a claimed fd is never closed here -- but not its conversation:
+        ``Session.Close()`` ends the portal session, the compositor tears
+        down the EIS context it had granted through it, and the Sender's
+        next ``dispatch()`` finds the connection dead. So close only once
+        injecting is finished, not before.
         """
         if self._closed:
             return
@@ -1051,7 +1158,10 @@ class RemoteDesktopSession:
         # session_handle_token is a *different* token from the handle_token
         # _request() injects itself: omitting it crashes xdg-desktop-portal
         # 1.22.1 outright (SIGABRT, "assertion failed:
-        # (session->token != NULL)") -- not optional.
+        # (session->token != NULL)") -- not optional. Held in a local rather
+        # than inlined, because the failure path below needs it to derive the
+        # session's own path and close it.
+        session_handle_token = uuid.uuid4().hex
         code, results = _request(
             connection,
             Gio,
@@ -1061,7 +1171,7 @@ class RemoteDesktopSession:
             "CreateSession",
             "(a{sv})",
             (),
-            {"session_handle_token": GLib.Variant("s", uuid.uuid4().hex)},
+            {"session_handle_token": GLib.Variant("s", session_handle_token)},
             timeout,
         )
         if code != 0:
@@ -1073,7 +1183,25 @@ class RemoteDesktopSession:
             # reply, so a malformed one fails the way the rest of this
             # module's do -- rather than as the KeyError a direct index
             # would raise straight past a caller's `except PortalError`.
-            raise PortalError("CreateSession returned no session_handle")
+            #
+            # The session still exists: `code == 0` means the user approved
+            # and the portal created it. This raise is above the guarded
+            # region below, so without closing here an approved remote-control
+            # grant would outlive the failure with nothing holding an address
+            # to close it by -- closed through the derived path for the same
+            # reason `_created_session2_handle` does.
+            _close_session(
+                connection,
+                Gio,
+                GLib,
+                busname,
+                _derived_session_path(connection, session_handle_token),
+            )
+            raise PortalProtocolError(
+                "CreateSession",
+                results,
+                "its results carry no string session_handle",
+            )
 
         # Past this point a session exists inside xdg-desktop-portal, and
         # nothing else can close it: no RemoteDesktopSession owns it yet,
@@ -1159,7 +1287,7 @@ class RemoteDesktopSession:
             raise PortalDeniedError(
                 "Start", "the user declined the remote-control consent dialog"
             )
-        new_restore_token = results.get("restore_token")
+        new_restore_token = _restore_token_from(results, "Start")
 
         eis_fd = _call_for_fd(
             connection,
@@ -1263,6 +1391,10 @@ def _create_input_capture_session_v1(
     ``Start``, which does not exist here -- so the caller must reject them
     before getting this far rather than have them silently ignored.
     """
+    # Held in a local for the same reason `RemoteDesktopSession.negotiate`
+    # does: the approved-but-unreadable path below closes by the session path
+    # this token derives.
+    session_handle_token = uuid.uuid4().hex
     code, results = _request(
         connection,
         Gio,
@@ -1273,7 +1405,7 @@ def _create_input_capture_session_v1(
         "(sa{sv})",
         ("",),
         {
-            "session_handle_token": GLib.Variant("s", uuid.uuid4().hex),
+            "session_handle_token": GLib.Variant("s", session_handle_token),
             "capabilities": GLib.Variant("u", int(types)),
         },
         timeout,
@@ -1284,17 +1416,91 @@ def _create_input_capture_session_v1(
         )
     session_handle = results.get("session_handle")
     if not isinstance(session_handle, str):
-        raise PortalError("CreateSession returned no session_handle")
+        # Approved and created, so it has to be closed before this raise --
+        # the caller gets an exception instead of a session and would
+        # otherwise leave a live input-capture grant behind. Same derived
+        # address, same reason, as `_created_session2_handle`.
+        _close_session(
+            connection,
+            Gio,
+            GLib,
+            busname,
+            _derived_session_path(connection, session_handle_token),
+        )
+        raise PortalProtocolError(
+            "CreateSession",
+            results,
+            "its results carry no string session_handle",
+        )
     return session_handle, _granted_capabilities(results)
+
+
+def _created_session2_handle(
+    reply: Any,
+    connection: Any,
+    Gio: Any,
+    GLib: Any,
+    busname: str,
+    session_handle_token: str,
+) -> str:
+    """The session handle out of a ``CreateSession2`` reply, validated.
+
+    `_call_sync` is given no ``reply_type`` here as everywhere else in the
+    module, so GDBus validates nothing about what comes back -- and this
+    was the last reply-consuming site still unpacking on faith: a
+    wrong-arity reply raised a bare ``ValueError`` out of the tuple
+    assignment and a non-dict ``results`` a bare ``AttributeError`` out of
+    ``.get()``, both escaping the ``except PortalError`` that
+    ``docs/troubleshooting.md`` promises covers the negotiation. The same
+    hole `_portal_version` and `_request` already closed for their replies,
+    closed the same way: a structural check, then the family's
+    :class:`PortalProtocolError`.
+
+    Worse than the exception type: every one of those escapes happened
+    *before* the cleanup-guarded region of ``negotiate()``, and the call
+    had already returned -- a session existed inside xdg-desktop-portal
+    with nothing left holding anything to close it by. An unreadable reply
+    is precisely the case where the *returned* handle is unavailable, so
+    the close here uses the one address that exists independently of the
+    reply: the session path the portal spec derives from the caller's own
+    ``session_handle_token``
+    (``/org/freedesktop/portal/desktop/session/SENDER/TOKEN``) -- the same
+    construction `_request` relies on for request paths. A spec-conforming
+    portal's session lives there; one that both parked the session
+    somewhere else and answered garbage is beyond tidying up after.
+    """
+    unpacked = reply.unpack()
+    if (
+        isinstance(unpacked, tuple)
+        and len(unpacked) == 1
+        and isinstance(unpacked[0], dict)
+    ):
+        session_handle = unpacked[0].get("session_handle")
+        if isinstance(session_handle, str):
+            return session_handle
+        detail = "its results carry no string session_handle"
+    else:
+        detail = (
+            "CreateSession2's reply is specified as a single results "
+            "dict, and this reply is not that shape"
+        )
+    _close_session(
+        connection,
+        Gio,
+        GLib,
+        busname,
+        _derived_session_path(connection, session_handle_token),
+    )
+    raise PortalProtocolError("CreateSession2", unpacked, detail)
 
 
 def _classify_signal_payload(
     args: tuple[Any, ...], session_handle: str, signal: str
 ) -> str:
-    """How `_wait_for_signal` should treat one unpacked signal payload.
+    """How an `InputCaptureSession` should treat one unpacked signal payload.
 
     ``"take"`` -- it is this session's, correctly shaped, record it.
-    ``"drop"`` -- another session's; keep waiting (logged, since a dropped
+    ``"drop"`` -- another session's; ignore it (logged, since a dropped
     signal is otherwise indistinguishable from one that never fired).
     ``"malformed"`` -- not the ``(o session_handle, a{sv} options)`` shape
     the spec gives every signal here.
@@ -1306,7 +1512,7 @@ def _classify_signal_payload(
     dropped before that check runs -- it is raised only for this session. A
     payload with no first element, or one that is not a string, cannot be
     matched to any session at all: there is no handle to compare it with, so
-    it is malformed for every possible waiter and is raised here whichever
+    it is malformed for every possible session and is raised here whichever
     session it might have been meant for -- the filter cannot run before it,
     only after. In the single-session process this almost always is, the
     distinction never arises.
@@ -1315,7 +1521,7 @@ def _classify_signal_payload(
         return "malformed"
     if args[0] != session_handle:
         logger.debug(
-            "ignoring %s for session %s while waiting for %s",
+            "ignoring %s for session %s, not for %s",
             signal,
             args[0],
             session_handle,
@@ -1341,6 +1547,27 @@ def _spec_int(value: Any) -> int:
     if isinstance(value, float):
         raise ValueError("a fractional value where the spec gives an integer")
     return int(value)
+
+
+def _restore_token_from(results: dict[str, Any], step: str) -> str | None:
+    """The ``restore_token`` out of a ``Start`` response, spec-typed.
+
+    This was the one portal-supplied value still stored unvalidated: both
+    session classes annotate the attribute ``str | None`` and document
+    handing it back on the next negotiation, so a non-string here either
+    crashed that later run (packing the ``s`` variant) or overwrote a
+    caller's saved token with garbage -- neither of them catchable as the
+    ``PortalError`` the negotiation promises, and both far from the reply
+    that caused them. The spec types the field ``s``; an absent one stays
+    ``None``, and anything else raises the same typed error the other
+    value-level checks (`_spec_int` and its callers) raise.
+    """
+    token = results.get("restore_token")
+    if token is None or isinstance(token, str):
+        return token
+    raise PortalProtocolError(
+        step, results, "restore_token is not the string the spec gives it"
+    )
 
 
 def _deactivation_id(options: dict[str, Any], signal: str) -> int:
@@ -1397,40 +1624,26 @@ def _activation_from_options(options: dict[str, Any], signal: str) -> Activation
 
 
 def _wait_for_signal(
-    connection: Any,
-    Gio: Any,
     GLib: Any,
-    busname: str,
-    interface: str,
+    session: InputCaptureSession,
     signal: str,
-    session_handle: str,
     timeout: float | None,
 ) -> tuple[Any, ...]:
-    """Block for one emission of ``signal`` for ``session_handle``, unpacked.
+    """Block until ``session`` holds an unread ``signal``, and take it.
 
     Unlike `_request`, nothing here *triggers* the signal: ``Activated`` and
     ``Deactivated`` fire whenever the compositor decides a pointer barrier
     was crossed, which the caller has no control over and which may happen
-    before this is even called (a long-enabled session, subscribed to
-    late) or not for a long time. ``timeout=None`` waits indefinitely --
-    the read a caller wants when there is nothing else useful to do but
-    wait for a user to move the pointer.
+    before this is even called or not for a long time. ``timeout=None``
+    waits indefinitely -- the read a caller wants when there is nothing else
+    useful to do but wait for a user to move the pointer.
 
-    **These signals are emitted on the portal object, not on the session
-    object.** Subscribing with the session handle as the D-Bus object path
-    -- the obvious reading of "a signal for this session", and what this
-    did until 2026-09-09 -- matches nothing, delivers nothing, and is
-    indistinguishable from a compositor that never fires the signal at all:
-    it cost this project a live investigation across two GNOME versions, a
-    standalone C reproducer and an upstream Mutter bug report before an
-    xdg-desktop-portal developer pointed out the mistake. The session is
-    identified by the signal's own first argument instead (``o
-    session_handle``, per the portal spec), so the subscription is on
-    `_OBJECT_PATH` and the filtering happens here, on the payload. It is
-    deliberately not done with ``signal_subscribe``'s ``arg0`` filter: the
-    D-Bus specification restricts plain ``arg0=`` match rules to arguments
-    of type STRING, and this one is an OBJECT_PATH, which is the same shape
-    of silent non-delivery all over again.
+    The D-Bus side lives in ``InputCaptureSession._subscribe``: its standing
+    subscriptions record each signal on the session and call every listener
+    in ``session._listeners``, which is where this registers its own
+    loop-quitter for the length of the wait. So what this reads is the
+    session's state rather than an emission, and a signal that arrived
+    between two waits is found by the second one.
 
     A payload that does not match the spec's ``(o session_handle, a{sv}
     options)`` shape raises :class:`PortalProtocolError` rather than being
@@ -1438,197 +1651,81 @@ def _wait_for_signal(
     exception but a hang.
     """
     loop = GLib.MainLoop()
-    result: dict[str, Any] = {}
-    malformed: dict[str, Any] = {}
     timed_out = False
-    # Distinct from `timed_out`: whether `on_timeout` ran at all, either
-    # path. `on_timeout` returns False whichever branch it takes, and False
-    # is what makes GLib deregister the source -- so the finally block must
-    # key its "already removed?" check on "did on_timeout fire", not on "did
-    # the wait time out". When a signal and the deadline land in the same
-    # poll, on_timeout takes the `_settled()` early return (leaving
-    # `timed_out` False) yet its False return still removed the source;
-    # keying on `timed_out` there would double-remove it and trip the very
-    # "Source ID N was not found" critical the guard exists to avoid.
-    timeout_fired = False
-    session_closed = False
+    # This wait's own copy of what is unread, because two waits can be in
+    # flight at once -- one inside a callback the other is dispatching -- and
+    # the first to finish takes the session's.
+    arrived = dict(session._unread)
 
     def _settled() -> bool:
-        """Whether some terminal outcome has already been recorded.
+        """Whether there is an answer, so no need to go on waiting."""
+        return session._session_closed or signal in arrived
 
-        GLib dispatches every source ready in one main-context iteration,
-        regardless of an earlier ``loop.quit()``, so two outcomes -- a
-        signal and the timeout, a signal and Closed -- can both fire in the
-        same poll. Every callback checks this first so the *first* recorded
-        outcome wins and the post-loop raise order is never handed a second
-        one to misreport (a delivered activation dropped for a timeout, a
-        protocol fault overwritten by session-closed).
-        """
-        return bool(result) or bool(malformed) or timed_out or session_closed
-
-    def on_closed(*_args: Any) -> None:
-        """End the wait: a closed session can never deliver the signal.
-
-        ``Closed`` is emitted on the **session object's own path** (unlike
-        ``Activated``/``Deactivated``, which fire on the portal object --
-        see above), so the subscription below uses ``session_handle`` as
-        the path and needs no payload filtering: any ``Closed`` there is
-        this session's. Without this subscription, a wait with
-        ``timeout=None`` on a session the compositor has ended -- a
-        compositor restart, the portal dying, capture revoked from a
-        settings panel -- blocked forever, indistinguishable from a signal
-        that merely had not fired yet.
-        """
-        nonlocal session_closed
+    def on_change() -> None:
+        """Stop the loop if what changed is what this wait is for."""
+        arrived.update(session._unread)
         if _settled():
-            return
-        logger.debug("session %s closed while waiting for %s", session_handle, signal)
-        session_closed = True
-        loop.quit()
-
-    def on_signal(
-        _conn: Any,
-        _sender: Any,
-        _path: Any,
-        _iface: Any,
-        _signal: Any,
-        params: Any,
-        *_a: Any,
-    ) -> None:
-        """Record the first matching signal; anything else is logged and dropped."""
-        if _settled():  # a subscription outliving its wait fires twice
-            return
-        args = params.unpack()
-        # The verdict is computed by `_classify_signal_payload`, but ACTED
-        # on here and the error raised only after the loop, because this
-        # runs inside a GLib callback: PyGI prints an exception raised here
-        # to stderr and swallows it, so a bare raise on a malformed payload
-        # would leave the loop running -- a timeout at best, an unbounded
-        # hang with timeout=None, both indistinguishable from a compositor
-        # that never fired.
-        verdict = _classify_signal_payload(args, session_handle, signal)
-        if verdict == "drop":
-            return
-        if verdict == "malformed":
-            malformed["args"] = args
             loop.quit()
-            return
-        logger.debug("received %s for session %s", signal, session_handle)
-        result["args"] = args
-        loop.quit()
 
     def on_timeout() -> bool:
-        """Stop the loop and record that it timed out rather than finished."""
-        nonlocal timed_out, timeout_fired
-        # Set first, before the early return: GLib removes the source the
-        # moment this returns False (which both paths do), so the finally
-        # block keys "already removed" on this, not on `timed_out`.
-        timeout_fired = True
-        if _settled():
-            # A signal delivered in the same poll as the deadline has
-            # already recorded its outcome; the timeout must not overwrite
-            # a real activation with PortalTimeoutError.
-            return False
+        """Stop the loop and record that the deadline passed."""
+        nonlocal timed_out
         timed_out = True
         loop.quit()
-        return False
+        return False  # one-shot; GLib removes the source when this is False
 
-    # Collected as they are made, and unsubscribed from the list, for
-    # `_request`'s reason: taking them into two locals before the try meant
-    # a failure in the second subscribe left the first one registered for
-    # the life of the connection, with nothing holding a handle to it.
-    subscriptions: list[Any] = []
+    logger.debug(
+        "waiting up to %s for %s on session %s",
+        "forever" if timeout is None else f"{timeout:g}s",
+        signal,
+        session._session_handle,
+    )
+    session._listeners.append(on_change)
+    session._waiting.append(arrived)
     try:
-        subscriptions.append(
-            connection.signal_subscribe(
-                busname,
-                interface,
-                signal,
-                _OBJECT_PATH,
-                None,
-                Gio.DBusSignalFlags.NONE,
-                on_signal,
-                None,
-            )
-        )
-        subscriptions.append(
-            connection.signal_subscribe(
-                busname,
-                _SESSION_INTERFACE,
-                "Closed",
-                session_handle,
-                None,
-                Gio.DBusSignalFlags.NONE,
-                on_closed,
-                None,
-            )
-        )
-        logger.debug(
-            "waiting up to %s for %s.%s on %s for session %s",
-            "forever" if timeout is None else f"{timeout:g}s",
-            interface,
-            signal,
-            _OBJECT_PATH,
-            session_handle,
-        )
-        if not result and not session_closed and not malformed:
+        if not _settled():
             timeout_source = None
             if timeout is not None:
                 timeout_source = GLib.timeout_add(int(timeout * 1000), on_timeout)
             try:
-                loop.run()
+                # Again when what stopped it was forgotten by a callback in
+                # the same turn; see InputCaptureSession._forget_activations.
+                while not (_settled() or timed_out):
+                    loop.run()
             finally:
                 # A fired timeout source has already deregistered itself --
                 # on_timeout() returns False, which is GLib's signal to
-                # remove it -- so only remove it here when the *signal*
-                # woke the loop instead. Removing it unconditionally trips
-                # a real GLib warning ("Source ID N was not found when
-                # attempting to remove it"), confirmed live: it fired on
-                # every real timeout this session hit, never against
-                # test_portal.py's fake GLib.source_remove, which just
-                # clears pending_timeout with no complaint either way.
-                # Keyed on `timeout_fired` (did on_timeout run), not
-                # `timed_out` (did the wait time out): a signal landing in
-                # the same poll as the deadline runs on_timeout down its
-                # `_settled` early return, which removes the source yet
-                # leaves `timed_out` False.
-                if timeout_source is not None and not timeout_fired:
+                # remove it -- and removing it again trips a real GLib
+                # warning ("Source ID N was not found when attempting to
+                # remove it"), confirmed live.
+                if timeout_source is not None and not timed_out:
                     GLib.source_remove(timeout_source)
     finally:
-        for subscription in subscriptions:
-            connection.signal_unsubscribe(subscription)
-    return _signal_outcome(
-        signal, timeout, result, malformed, timed_out, session_closed
-    )
-
-
-def _signal_outcome(
-    signal: str,
-    timeout: float | None,
-    result: dict[str, Any],
-    malformed: dict[str, Any],
-    timed_out: bool,
-    session_closed: bool,
-) -> tuple[Any, ...]:
-    """Raise for the terminal outcome `_wait_for_signal` recorded, or return it.
-
-    Order is load-bearing and matches the callbacks' `_settled` guard:
-    whichever outcome was recorded first is the only one set, so this order
-    only ever decides between genuinely simultaneous dispatches, where a
-    session that has closed or a payload that was malformed is the more
-    useful answer than "timed out".
-    """
-    if session_closed:
+        session._listeners.remove(on_change)
+        # By identity: another wait's copy can be equal to this one.
+        session._waiting[:] = [w for w in session._waiting if w is not arrived]
+    # Read after the loop rather than captured by a callback: GLib dispatches
+    # every source ready in one iteration, so a signal and the deadline can
+    # both fire in the same poll, and a delivered activation must not be
+    # dropped for a timeout.
+    if session._session_closed:
         raise PortalSessionClosedError(signal)
-    if malformed:
-        raise PortalProtocolError(signal, malformed["args"])
-    if timed_out:
-        # timed_out is only ever set inside on_timeout, itself only ever
-        # registered when timeout is not None -- so this always holds, but
-        # not in a shape mypy can see across the closure.
-        assert timeout is not None
+    entry = arrived.get(signal)
+    if entry is None:
+        assert timeout is not None  # nothing else ends the loop unsettled
         raise PortalTimeoutError(signal, timeout)
-    return result["args"]
+    # Whatever arrived before the signal being taken goes with it: a
+    # Deactivated older than this Activated ended some earlier capture, and
+    # an Activated older than this Deactivated began the one that is over.
+    # What arrived after it stays for the wait it belongs to.
+    while signal in session._unread:
+        session._unread.pop(next(iter(session._unread)))
+    # The verdict was judged once, at arrival -- see on_capture. Re-judging
+    # here would be the same check against a second handle source.
+    verdict, args = entry
+    if verdict == "malformed":
+        raise PortalProtocolError(signal, args)
+    return args
 
 
 class Activation(NamedTuple):
@@ -1717,6 +1814,30 @@ class InputCaptureSession:
         self._eis_fd_claimed = False
         self._busname = busname
         self._closed = False
+        # True once the session is known to have ended, from either side.
+        # Every wait checks it, because D-Bus replays nothing: a session
+        # that ended between two waits is otherwise unknowable to the second
+        # one, which then blocks forever on its default timeout=None.
+        self._session_closed = False
+        # The newest Activated and the newest Deactivated, in the order they
+        # arrived, each held as its arrival-time verdict ("take" or
+        # "malformed", judged once in `on_capture`) with its payload, until
+        # a wait takes it.
+        self._unread: dict[str, tuple[str, tuple[Any, ...]]] = {}
+        # Called whenever either of the above changes; an in-flight wait
+        # registers its loop-quitter here (see _wait_for_signal).
+        self._listeners: list[Any] = []
+        # Each in-flight wait's own copy of `_unread`.
+        self._waiting: list[dict[str, tuple[str, tuple[Any, ...]]]] = []
+        self._subscriptions: list[Any] = []
+        # The pair _forget_activations needs: the arguments the Activated
+        # subscription was made with, so that it can be made again, and the
+        # subscription itself. Both are set by `_subscribe` on the next
+        # line; the placeholders only exist so the attributes are declared
+        # in one visible place, beside each other.
+        self._activated_match: tuple[Any, ...] = ()
+        self._activated_subscription: Any = None
+        self._subscribe()
         self.restore_token = restore_token
         """The token to pass as ``restore_token=`` on the next call to
         avoid re-prompting, or ``None`` -- see
@@ -1750,6 +1871,204 @@ class InputCaptureSession:
             elif granted is None or granted & DeviceType.POINTER:
                 ...  # a pointer may be captured, or the portal did not say
         """
+
+    def _subscribe(self) -> None:
+        """Watch this session's signals for its whole life.
+
+        Per-wait subscriptions are not enough, and that is what these
+        replace: GDBus matches a signal against the subscriptions in place
+        when the message *arrives* (in its worker thread, which reads the
+        socket regardless of any main loop), and D-Bus replays nothing to a
+        late subscriber. A signal emitted between two waits was matched
+        against nothing at all, and the next wait blocked forever on
+        something that had already happened -- a session that had ended, a
+        capture activated before `wait_for_activation` was reached, or one
+        that ended while the caller was still reading its input.
+
+        **Activated and Deactivated are emitted on the portal object, not on
+        the session object.** Subscribing with the session handle as the
+        D-Bus object path -- the obvious reading of "a signal for this
+        session", and what this did until 2026-09-09 -- matches nothing,
+        delivers nothing, and is indistinguishable from a compositor that
+        never fires the signal at all: it cost this project a live
+        investigation across two GNOME versions, a standalone C reproducer
+        and an upstream Mutter bug report before an xdg-desktop-portal
+        developer pointed out the mistake. The session is identified by the
+        signal's own first argument instead (``o session_handle``, per the
+        portal spec), so the filtering happens here, on the payload. It is
+        deliberately not done with ``signal_subscribe``'s ``arg0`` filter:
+        the D-Bus specification restricts plain ``arg0=`` match rules to
+        arguments of type STRING, and this one is an OBJECT_PATH, which is
+        the same shape of silent non-delivery all over again.
+
+        ``Closed`` is the opposite: it fires on the session's own path. It
+        is also something only a living portal can send, so the bus's
+        ``NameOwnerChanged`` is watched beside it -- a portal that crashes
+        takes its sessions with it and says nothing.
+
+        ``signal_subscribe`` invokes callbacks in the thread-default main
+        context of the subscribing thread -- the global default here, since
+        this module never pushes one -- and every wait's ``GLib.MainLoop()``
+        iterates that same context. So a signal that arrives while no loop
+        runs is *dispatched* on the next wait's first iteration, where the
+        listener that wait registered ends it.
+
+        The callbacks hold only a weak reference to this session: the
+        subscriptions live in GLib's shared session-bus singleton, and a
+        strong closure there would keep an abandoned, never-closed session
+        alive forever -- ``__del__`` could then never run to close an
+        unclaimed EIS fd.
+        """
+        gio_modules = _gio()
+        if gio_modules is None:  # pragma: no cover - unreachable once negotiated
+            return
+        Gio, _GLib = gio_modules
+        weak_self = weakref.ref(self)
+        session_handle = self.session_handle
+
+        def on_closed(*_args: Any) -> None:
+            """Record that the portal ended the session, or went away."""
+            session = weak_self()
+            if session is None:  # pragma: no cover - subscription outlived us
+                return
+            logger.debug("session %s closed by the portal", session_handle)
+            session._end()
+
+        def on_capture(
+            _conn: Any,
+            _sender: Any,
+            _path: Any,
+            _iface: Any,
+            signal: str,
+            params: Any,
+            *_a: Any,
+        ) -> None:
+            """Keep this session's signal until a wait takes it."""
+            session = weak_self()
+            if session is None:  # pragma: no cover - subscription outlived us
+                return
+            args = params.unpack()
+            # Judged once, here at arrival, and stored with its verdict: a
+            # malformed payload is kept like any other and raised by the
+            # wait that takes it, because PyGI prints an exception raised in
+            # a GLib callback to stderr and swallows it, leaving the wait
+            # running. The one thing a malformed payload may not do is
+            # displace a deliverable one: garbage that cannot even be
+            # matched to a session (a non-string handle is malformed for
+            # every session at once) would otherwise overwrite a genuine
+            # unread capture, which the next wait could then never have.
+            verdict = _classify_signal_payload(args, session_handle, signal)
+            if verdict == "drop":
+                return
+            pending = session._unread.get(signal)
+            if verdict == "malformed" and pending is not None and pending[0] == "take":
+                logger.debug(
+                    "ignoring a malformed %s: a deliverable one is unread", signal
+                )
+                return
+            logger.debug("received %s for %s", signal, session_handle)
+            # Popped first so that the dict stays in order of arrival, which
+            # is what tells a wait which of the two is the older.
+            session._unread.pop(signal, None)
+            session._unread[signal] = (verdict, args)
+            session._notify()
+
+        for sender, interface, signal, path, arg0, callback in (
+            (
+                self._busname,
+                _SESSION_INTERFACE,
+                "Closed",
+                self._session_handle,
+                None,
+                on_closed,
+            ),
+            (
+                "org.freedesktop.DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
+                self._busname,
+                on_closed,
+            ),
+            (
+                self._busname,
+                _INPUT_CAPTURE,
+                "Activated",
+                _OBJECT_PATH,
+                None,
+                on_capture,
+            ),
+            (
+                self._busname,
+                _INPUT_CAPTURE,
+                "Deactivated",
+                _OBJECT_PATH,
+                None,
+                on_capture,
+            ),
+        ):
+            match = (
+                sender,
+                interface,
+                signal,
+                path,
+                arg0,
+                Gio.DBusSignalFlags.NONE,
+                callback,
+                None,
+            )
+            subscription = self._connection.signal_subscribe(*match)
+            self._subscriptions.append(subscription)
+            if signal == "Activated":
+                self._activated_match = match
+                self._activated_subscription = subscription
+        # The weak callbacks above let an abandoned session be collected,
+        # but collection alone would leave its subscriptions -- and their
+        # bus match rules -- registered on GLib's shared connection for the
+        # life of the process, two of them matched on the portal's shared
+        # object path. This finalizer is what takes them with the object:
+        # it holds the connection and the same mutable list
+        # `_forget_activations` keeps current, never the session itself, so
+        # it keeps nothing alive. `close()` empties that list first, which
+        # makes the finalizer a no-op after an orderly close.
+        weakref.finalize(
+            self, _unsubscribe_leftovers, self._connection, self._subscriptions
+        )
+
+    def _forget_activations(self) -> None:
+        """Drop every activation the portal sent before now.
+
+        For the calls that stop capture until the next ``Enable``. An
+        activation from before one of them would otherwise be handed to the
+        first wait after that ``Enable``, as if the new barriers had been
+        crossed. Emptying `_unread` is not enough: a signal that came in while
+        no loop was running is still queued inside GLib, which throws it away
+        only when the subscription it matched is gone. The portal answers in
+        order, so by the time the call has returned every older signal is
+        either in `_unread` or in that queue.
+        """
+        for unread in (self._unread, *self._waiting):
+            unread.pop("Activated", None)
+        if self._closed:  # by a callback, while the call was in flight
+            return
+        # The new one first, so that the bus never sees the match rule go.
+        subscription = self._connection.signal_subscribe(*self._activated_match)
+        self._connection.signal_unsubscribe(self._activated_subscription)
+        self._subscriptions.remove(self._activated_subscription)
+        self._subscriptions.append(subscription)
+        self._activated_subscription = subscription
+
+    def _notify(self) -> None:
+        """Tell every wait in flight that something changed."""
+        # list() because a woken listener's cleanup may unregister itself
+        # before this loop finishes.
+        for listener in list(self._listeners):
+            listener()
+
+    def _end(self) -> None:
+        """Record that the session is over, and end any wait on it."""
+        self._session_closed = True
+        self._notify()
 
     @property
     def session_handle(self) -> str:
@@ -1817,12 +2136,25 @@ class InputCaptureSession:
     def disable(self, timeout: float = _DEFAULT_TIMEOUT) -> None:
         """Prevent capture from being triggered again until :meth:`enable`.
 
-        Does not end a capture already in progress -- see :meth:`release`
-        for that -- and, per the portal spec, emits no signal of its own
-        even though it can leave a `Deactivated` still in flight for a
-        capture that was already active when this was called.
+        Per the portal spec, no `Deactivated` follows, not even for a capture
+        that was active when this was called, though one already in flight can
+        still arrive. Hand an active capture back with :meth:`release` first.
+
+        An activation that no wait has returned yet is forgotten, so
+        :meth:`wait_for_activation` answers only for what happens after the
+        next :meth:`enable`.
         """
-        self._plain_call("Disable", timeout=timeout)
+        # The forget runs in a finally: a Disable whose reply misses the
+        # deadline may have been processed by the portal all the same, and
+        # the stale pre-disable activation it should have cleared would then
+        # be handed to the first wait after the next Enable as if the new
+        # state had triggered it. Forgetting is safe whether or not the
+        # portal acted -- losing an activation degrades to re-waiting,
+        # inventing one does not degrade at all.
+        try:
+            self._plain_call("Disable", timeout=timeout)
+        finally:
+            self._forget_activations()
 
     def release(
         self,
@@ -1929,7 +2261,8 @@ class InputCaptureSession:
         **Calling this suspends the session.** The spec is explicit: after
         this call the caller must call :meth:`enable` again, even if
         capture was already enabled before. Passing an empty list clears
-        every barrier already set.
+        every barrier already set. An activation that no wait has returned
+        yet is forgotten, as :meth:`disable` forgets it.
         """
         gio_modules = _gio()
         if gio_modules is None:  # pragma: no cover - unreachable once negotiated
@@ -1942,21 +2275,27 @@ class InputCaptureSession:
             }
             for barrier_id, x1, y1, x2, y2 in barriers
         ]
-        code, results = _request(
-            self._connection,
-            Gio,
-            GLib,
-            self._busname,
-            _INPUT_CAPTURE,
-            "SetPointerBarriers",
-            "(oa{sv}aa{sv}u)",
-            (self.session_handle,),
-            {},
-            timeout,
-            trailing_args=(packed, zone_set),
-        )
-        if code != 0:
-            raise PortalDeniedError("SetPointerBarriers")
+        # In a finally for the reason disable() gives: a timed-out or denied
+        # call may still have suspended the session, and a stale activation
+        # kept through it would be served after the next Enable.
+        try:
+            code, results = _request(
+                self._connection,
+                Gio,
+                GLib,
+                self._busname,
+                _INPUT_CAPTURE,
+                "SetPointerBarriers",
+                "(oa{sv}aa{sv}u)",
+                (self.session_handle,),
+                {},
+                timeout,
+                trailing_args=(packed, zone_set),
+            )
+            if code != 0:
+                raise PortalDeniedError("SetPointerBarriers")
+        finally:
+            self._forget_activations()
         # `results` is a dict by `_request`'s own guarantee; the *value* at
         # `failed_barriers` (an `au` per the spec) is not. A non-iterable
         # there would crash the caller with a raw TypeError past
@@ -1992,39 +2331,40 @@ class InputCaptureSession:
         until someone does that, and `timeout=None` -- the default -- waits
         for exactly as long as that takes. Pass a real number for any
         caller that would rather fail than sit there.
+
+        An activation that arrived since the last wait is returned at once,
+        so nothing is lost between :meth:`enable` and this call. That
+        capture may already have ended, in which case
+        :meth:`wait_for_deactivation` returns immediately too. Only the
+        newest activation is kept, and only until :meth:`disable` or
+        :meth:`set_pointer_barriers` is called.
+
+        A session that has ended -- closed by the portal, closed by
+        :meth:`close`, or gone with a portal that crashed -- raises
+        :class:`PortalSessionClosedError`, whether that happened before this
+        call or during it.
         """
         gio_modules = _gio()
         if gio_modules is None:  # pragma: no cover - unreachable once negotiated
             raise PortalError("PyGObject is not installed")
-        Gio, GLib = gio_modules
-        _session_handle, options = _wait_for_signal(
-            self._connection,
-            Gio,
-            GLib,
-            self._busname,
-            _INPUT_CAPTURE,
-            "Activated",
-            self.session_handle,
-            timeout,
-        )
+        _Gio, GLib = gio_modules
+        _session_handle, options = _wait_for_signal(GLib, self, "Activated", timeout)
         return _activation_from_options(options, "Activated")
 
     def wait_for_deactivation(self, timeout: float | None = None) -> int:
-        """Block until the current capture ends, returning its activation_id."""
+        """Block until the current capture ends, returning its activation_id.
+
+        Returns at once if the capture ended before this was called, even
+        when another has started since: that one is still there for
+        :meth:`wait_for_activation`. Raises
+        :class:`PortalSessionClosedError` for a session that has ended,
+        exactly as :meth:`wait_for_activation` does -- see there.
+        """
         gio_modules = _gio()
         if gio_modules is None:  # pragma: no cover - unreachable once negotiated
             raise PortalError("PyGObject is not installed")
-        Gio, GLib = gio_modules
-        _session_handle, options = _wait_for_signal(
-            self._connection,
-            Gio,
-            GLib,
-            self._busname,
-            _INPUT_CAPTURE,
-            "Deactivated",
-            self.session_handle,
-            timeout,
-        )
+        _Gio, GLib = gio_modules
+        _session_handle, options = _wait_for_signal(GLib, self, "Deactivated", timeout)
         return _deactivation_id(options, "Deactivated")
 
     def close(self) -> None:
@@ -2043,6 +2383,16 @@ class InputCaptureSession:
             except OSError as exc:
                 logger.debug("closing the EIS fd failed: %s", exc)
         self._eis_fd = None
+        # The subscriptions end with the session they watch: left behind, the
+        # shared bus connection would dispatch into them for as long as the
+        # process lives. The portal does not confirm a Session.Close() with a
+        # Closed of its own, so a wait running further up this thread's stack
+        # -- close() called from a GLib callback -- is ended from here.
+        if self._connection is not None:
+            for subscription in self._subscriptions:
+                self._connection.signal_unsubscribe(subscription)
+        self._subscriptions.clear()
+        self._end()
         if self._session_handle is None or self._connection is None:
             return
         gio_modules = _gio()
@@ -2182,25 +2532,47 @@ class InputCaptureSession:
                 connection, Gio, GLib, busname, int(types), timeout
             )
         else:
-            reply = _call_sync(
-                connection,
-                Gio,
-                GLib,
-                busname,
-                _OBJECT_PATH,
-                _INPUT_CAPTURE,
-                "CreateSession2",
-                GLib.Variant(
-                    "(a{sv})",
-                    ({"session_handle_token": GLib.Variant("s", uuid.uuid4().hex)},),
-                ),
-                None,
-                int(timeout * 1000),
+            # The token is held onto rather than inlined because it is also
+            # the cleanup address of last resort: if the reply cannot even
+            # be parsed, the session path the spec derives from this token
+            # is the only handle there is to close by. See
+            # `_created_session2_handle`.
+            session_handle_token = uuid.uuid4().hex
+            create_options = {
+                "session_handle_token": GLib.Variant("s", session_handle_token)
+            }
+            try:
+                reply = _call_sync(
+                    connection,
+                    Gio,
+                    GLib,
+                    busname,
+                    _OBJECT_PATH,
+                    _INPUT_CAPTURE,
+                    "CreateSession2",
+                    GLib.Variant("(a{sv})", (create_options,)),
+                    None,
+                    int(timeout * 1000),
+                )
+            except PortalTimeoutError:
+                # A client-side timeout cancels only the wait, never the
+                # call already sent: the portal may well have processed it
+                # and created the session, which nothing else can ever
+                # close -- the same reasoning `_request` gives for its
+                # Request.Close on an unanswered call. The token-derived
+                # path is the cleanup address of last resort here exactly
+                # as it is for an unreadable reply.
+                _close_session(
+                    connection,
+                    Gio,
+                    GLib,
+                    busname,
+                    _derived_session_path(connection, session_handle_token),
+                )
+                raise
+            session_handle = _created_session2_handle(
+                reply, connection, Gio, GLib, busname, session_handle_token
             )
-            (results,) = reply.unpack()
-            session_handle = results.get("session_handle")
-            if not isinstance(session_handle, str):
-                raise PortalError("CreateSession2 returned no session_handle")
 
         # Past this point a session exists inside xdg-desktop-portal, and
         # nothing else can close it -- see RemoteDesktopSession.negotiate's
@@ -2234,7 +2606,7 @@ class InputCaptureSession:
                     raise PortalDeniedError(
                         "Start", "the user declined the input-capture consent dialog"
                     )
-                new_restore_token = start_results.get("restore_token")
+                new_restore_token = _restore_token_from(start_results, "Start")
                 # Version 2 answers here with what it granted, where v1
                 # answered in CreateSession. Same field, same meaning, read
                 # the same way -- see `_granted_capabilities`.

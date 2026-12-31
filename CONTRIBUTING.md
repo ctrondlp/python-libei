@@ -54,21 +54,31 @@ one would hang to its timeout instead of skipping.
 CI runs the suite on Python 3.10–3.13 against Ubuntu's libei, which is 1.2.1 —
 deliberately older than the 1.6.0 used for development, so the 1.0.0 core
 floor and the version gates both get exercised on a real build rather than
-only on paper. A weekly `libei-floor` job goes further, building 1.0.0 and
-1.1.0 from source and running the suite against each — the declared floor,
-executed rather than claimed — and `workflow_dispatch` triggers it on demand.
+only on paper. A weekly `libei-floor` job goes further, building 1.0.0, 1.1.0,
+1.3.901 and 1.4.0 from source and running the suite against each — the
+declared floor, and the two releases this package refuses, executed rather
+than claimed — and `workflow_dispatch` triggers it on demand.
 
-To reproduce either locally, build an old libei and point the loader at it:
+To reproduce either locally, build an old libei next to this checkout and
+point the loader at it. Run all of this from the checkout; the build needs
+meson, ninja, a C compiler, the libevdev and libsystemd development packages,
+and Python's `jinja2` and `attrs`:
 
 ```sh
 git clone --depth 1 --branch 1.2.1 \
-    https://gitlab.freedesktop.org/libinput/libei.git
-cd libei && meson setup build -Dtests=disabled -Ddocumentation=[] \
-    --prefix=$PWD/prefix && ninja -C build install
-LD_LIBRARY_PATH=$PWD/prefix/lib64 pytest -q -rs   # from this checkout
+    https://gitlab.freedesktop.org/libinput/libei.git ../libei-1.2.1
+(cd ../libei-1.2.1 && meson setup build -Dtests=disabled \
+    -Ddocumentation=[] --prefix="$PWD/prefix" --libdir=lib &&
+    ninja -C build install)
+LD_LIBRARY_PATH="$PWD/../libei-1.2.1/prefix/lib" pytest -q -rs
 ```
 
-Expect passes plus skips, never failures or hangs.
+Expect passes plus skips, never failures or hangs. Check which library was
+tested too, because a wrong path is not an error — the loader quietly falls
+back to the system's libei. With the same `LD_LIBRARY_PATH`,
+`python3 -c "from libei import ei; print(ei.installed_version())"` has to print
+the version you built (a 1.3.901 prints as 1.4.0). `--libdir=lib` is there
+because the default differs between distributions.
 
 ### Checking the bindings against the headers
 

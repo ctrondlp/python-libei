@@ -1,6 +1,6 @@
 # What has actually been verified
 
-The package is beta (`0.8.6`) and the API is not frozen — expect renames
+The package is beta (`0.9.0`) and the API is not frozen — expect renames
 before 1.0. This page is what that qualifier covers, concretely: which paths
 have been driven against real libraries, which have only ever been driven
 against fakes, and which libei versions the whole thing has met.
@@ -96,8 +96,8 @@ By hand:
 - Verified against a locally built **1.2.1** — 130 passed, 4 skipped as of
   that run, the 1.4 and 1.6 features gating themselves out.
 - CI repeats the 1.2.1 run on Python 3.10–3.13, and the weekly `libei-floor`
-  job builds 1.0.0 and 1.1.0 from source and runs the suite against each —
-  the declared floor executed rather than asserted.
+  job builds 1.0.0, 1.1.0, 1.3.901 and 1.4.0 from source and runs the suite
+  against each — the declared floor executed rather than asserted.
 - Re-run 2026-09-30 against **1.6.0** on Fedora 45 (libei 1.6.0-3, under Python
   3.15rc2) and against Ubuntu 24.04's **1.2.1** in a container: the full suite
   passes on both, the 1.4 and 1.6 features gating themselves out on 1.2.1.
