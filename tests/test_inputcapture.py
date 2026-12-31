@@ -101,6 +101,9 @@ class FakeInputCaptureConnection:
         self.fd_responses = fd_responses or {"ConnectToEIS": _fresh_fd()}
         self.calls: list[tuple[str, Any]] = []
         self.unanswered: list[tuple[str, str, str]] = []
+        # The flags each no-reply call was sent with, in `unanswered` order --
+        # how a test tells a NO_AUTO_START Close from a plain one.
+        self.unanswered_flags: list[Any] = []
         self.call_targets: list[tuple[str, Any, Any, Any]] = []
         self._unique_name = unique_name
         self._subscriptions: dict[tuple[str, str, str], Any] = {}
@@ -138,6 +141,7 @@ class FakeInputCaptureConnection:
         a Close was addressed to, not only that one was sent.
         """
         self.unanswered.append((args[2], args[3], args[1]))
+        self.unanswered_flags.append(args[6] if len(args) > 6 else None)
 
     def call_sync(
         self,
@@ -1740,29 +1744,6 @@ def test_an_abandoned_session_unsubscribes_when_collected() -> None:
     assert connection._subscriptions == {}
 
 
-def test_a_create_session2_call_timeout_closes_the_derived_session() -> None:
-    # A client-side timeout cancels only the wait: the portal may have
-    # processed the already-sent CreateSession2 and created the session,
-    # which nothing but the token-derived path can ever close.
-    class CreateTimesOut(FakeInputCaptureConnection):
-        def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
-            if args[3] == "CreateSession2":
-                raise FakeGLibError(
-                    "Timeout was reached", domain="g-io-error-quark", code=24
-                )
-            return super().call_sync(*args, **kwargs)
-
-    connection = CreateTimesOut()
-    with install_fake_gi(connection):
-        with pytest.raises(portal.PortalTimeoutError):
-            portal.InputCaptureSession.negotiate(connection=connection)
-    closed = [target for target in connection.call_targets if target[0] == "Close"]
-    assert len(closed) == 1
-    assert closed[0][2].startswith(
-        f"/org/freedesktop/portal/desktop/session/{connection._escaped_sender()}/"
-    )
-
-
 def test_a_timed_out_disable_still_forgets_the_unread_activation() -> None:
     # The portal can process a Disable whose reply misses the deadline, so
     # the forget must not be skipped on the raise: kept, the pre-disable
@@ -1789,6 +1770,96 @@ def test_a_timed_out_disable_still_forgets_the_unread_activation() -> None:
         _emit_capture(connection, "Activated", 2)
         assert session.wait_for_activation(timeout=1.0).activation_id == 2
         session.close()
+
+
+def test_a_failed_disable_keeps_the_unread_activation() -> None:
+    # AccessDenied means the portal refused and changed nothing: capture
+    # may well still be live, and the unread activation carries the
+    # activation_id release() needs -- forgetting it would leave close()
+    # as the only way to hand the input back. Only success and timeout
+    # invalidate; a definite failure preserves.
+    class DisableFails(FakeInputCaptureConnection):
+        def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
+            if args[3] == "Disable":
+                raise FakeGLibError(
+                    "GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: no",
+                    domain="g-dbus-error-quark",
+                    code=9,
+                )
+            return super().call_sync(*args, **kwargs)
+
+    connection = DisableFails()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        session.enable()
+        _emit_capture(connection, "Activated", 7)
+        with pytest.raises(portal.PortalError) as failure:
+            session.disable(timeout=0.5)
+        assert not isinstance(failure.value, portal.PortalTimeoutError)
+        assert session.wait_for_activation(timeout=1.0).activation_id == 7
+        session.close()
+
+
+def test_an_activation_arriving_after_a_timed_out_disable_is_flushed() -> None:
+    # A Disable whose reply misses its deadline has no order anchor: a
+    # pre-disable Activated can arrive AFTER that call's own forget, and
+    # the replacement subscription stores it. The Enable reply is the
+    # first moment provably ordered after every such signal -- the portal
+    # emitted it before answering the Disable, and answered the Disable
+    # before answering the Enable -- so enable() flushes again then, and
+    # the wait after it answers only for a crossing after that Enable.
+    class DisableTimesOut(FakeInputCaptureConnection):
+        def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
+            if args[3] == "Disable":
+                raise FakeGLibError(
+                    "Timeout was reached", domain="g-io-error-quark", code=24
+                )
+            return super().call_sync(*args, **kwargs)
+
+    connection = DisableTimesOut()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        session.enable()
+        with pytest.raises(portal.PortalTimeoutError):
+            session.disable(timeout=0.5)
+        # The late pre-disable signal, landing on the replacement
+        # subscription that disable()'s own forget installed.
+        _emit_capture(connection, "Activated", 1)
+        session.enable()
+        with pytest.raises(portal.PortalTimeoutError):
+            session.wait_for_activation(timeout=1.0)
+        _emit_capture(connection, "Activated", 2)
+        assert session.wait_for_activation(timeout=1.0).activation_id == 2
+        session.close()
+
+
+def test_a_timed_out_create_session2_closes_without_waiting() -> None:
+    # The portal just spent the caller's whole deadline not answering
+    # CreateSession2, so the cleanup Close must not wait on GDBus's own
+    # 25-second default against the same stuck portal: it is sent with no
+    # reply expected and with NO_AUTO_START, exactly like
+    # _release_request's Request.Close -- same address, same reasons.
+    class CreateSession2TimesOut(FakeInputCaptureConnection):
+        def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
+            if args[3] == "CreateSession2":
+                raise FakeGLibError(
+                    "Timeout was reached", domain="g-io-error-quark", code=24
+                )
+            return super().call_sync(*args, **kwargs)
+
+    connection = CreateSession2TimesOut()
+    with install_fake_gi(connection):
+        with pytest.raises(portal.PortalTimeoutError):
+            portal.InputCaptureSession.negotiate(connection=connection, timeout=0.5)
+    assert "Close" not in [method for method, _args in connection.calls]
+    assert [
+        (interface, method) for interface, method, _path in connection.unanswered
+    ] == [(portal._SESSION_INTERFACE, "Close")]
+    _interface, _method, path = connection.unanswered[0]
+    # The token-derived session path: the only address there is when the
+    # reply never came, under the fake's ":1.99" unique name.
+    assert path.startswith("/org/freedesktop/portal/desktop/session/1_99/")
+    assert connection.unanswered_flags == [2]  # Gio.DBusCallFlags.NO_AUTO_START
 
 
 def test_a_malformed_payload_does_not_displace_an_unread_activation() -> None:

@@ -30,6 +30,32 @@ All notable changes to python-libei are recorded here. The format follows
 
 ### Fixed
 
+- **A `Disable` that fails outright keeps the unread activation, and one
+  that times out can no longer leak a stale one past the next `Enable`.**
+  The forget ran in a `finally`, which was both too eager and not eager
+  enough. Too eager: on a definite refusal (`AccessDenied`) the portal
+  changed nothing and the capture may still be live, yet the forget threw
+  away the `activation_id` that `release()` needs, leaving `close()` as
+  the only way to hand the input back — now a definite failure preserves
+  it, and only success and timeout invalidate. Not eager enough: a
+  timed-out `Disable` has no reply to order against, so a pre-disable
+  `Activated` could arrive *after* the forget, sit unread, and be handed
+  to the first wait after the next `Enable` as if the new barriers had
+  been crossed. `enable()` now flushes once more after its own reply —
+  the first moment provably ordered after every such signal, since the
+  portal emitted it before answering the `Disable` and answered the
+  `Disable` before answering the `Enable` — so a wait after `Enable`
+  answers only for what that `Enable` armed.
+
+- **A `CreateSession2` whose reply misses the deadline no longer waits up
+  to another 25 seconds to clean up.** The cleanup `Session.Close` on the
+  token-derived path was a synchronous call with GDBus's default reply
+  timeout — against a portal that had just spent the caller's whole
+  deadline not answering. It is now sent without waiting for a reply and
+  with `NO_AUTO_START`, exactly as the unanswered-request `Request.Close`
+  already was, so the caller's `PortalTimeoutError` is raised when their
+  own deadline expires rather than half a minute later.
+
 - **`Seat.bind()` decomposes an OR'd capability instead of hanging on it.**
   `DeviceCapability` is an `enum.IntFlag`, so `bind((POINTER | KEYBOARD,))`
   is the most natural thing the type invites — and the variadic C call

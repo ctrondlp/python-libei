@@ -466,6 +466,39 @@ def _close_session(
         logger.debug("closing the portal session failed: %s", exc)
 
 
+def _abandon_session(
+    connection: Any,
+    Gio: Any,
+    busname: str,
+    session_handle: str,
+) -> None:
+    """``Session.Close()`` sent without waiting for the reply.
+
+    For cleanup after a *timeout*, where `_close_session` is the wrong
+    shape: its synchronous call waits on GDBus's default 25-second reply
+    timeout (`_GIO_DEFAULT_TIMEOUT_MSEC`), and a portal being cleaned up
+    after a timeout has just proven it may not answer at all -- the
+    caller's own deadline is already spent, and waiting again would blow
+    through it by half a minute before the `PortalTimeoutError` could be
+    raised. Sent with ``NO_AUTO_START`` for `_release_request`'s reason:
+    the call is addressed to the portal's well-known name, and a plain
+    call would D-Bus-activate (respawn) a portal that has died, just to
+    deliver a Close to a session the dead one took with it.
+    """
+    connection.call(
+        busname,
+        session_handle,
+        _SESSION_INTERFACE,
+        "Close",
+        None,
+        None,
+        Gio.DBusCallFlags.NO_AUTO_START,
+        -1,
+        None,
+        None,
+    )
+
+
 def _returned_handle(reply: Any) -> str | None:
     """The request object path a Request-returning call replied with.
 
@@ -1829,6 +1862,13 @@ class InputCaptureSession:
         self._listeners: list[Any] = []
         # Each in-flight wait's own copy of `_unread`.
         self._waiting: list[dict[str, tuple[str, tuple[Any, ...]]]] = []
+        # Armed by a Disable whose reply missed its deadline: with no reply
+        # there is no proof the portal's older signals have all arrived, so
+        # a pre-disable Activated can land *after* that call's own forget
+        # and sit unread. The next successful Enable flushes again -- its
+        # reply being the first moment provably ordered after every such
+        # signal. See disable() and enable().
+        self._flush_after_enable = False
         self._subscriptions: list[Any] = []
         # The pair _forget_activations needs: the arguments the Activated
         # subscription was made with, so that it can be made again, and the
@@ -2132,6 +2172,18 @@ class InputCaptureSession:
         is how a caller finds out that it was.
         """
         self._plain_call("Enable", timeout=timeout)
+        if self._flush_after_enable:
+            # A Disable before this one timed out, so a pre-disable
+            # Activated may have arrived at any point since -- including
+            # after that call's own forget. This reply is the first order
+            # anchor since then: the portal emitted any such signal before
+            # it answered the Disable, and answered the Disable before it
+            # answered this Enable, so a stale signal -- if there was one --
+            # is here by now, while one from a barrier crossed after this
+            # Enable transits later and is kept. Flushing here takes
+            # exactly the stale ones.
+            self._forget_activations()
+            self._flush_after_enable = False
 
     def disable(self, timeout: float = _DEFAULT_TIMEOUT) -> None:
         """Prevent capture from being triggered again until :meth:`enable`.
@@ -2142,19 +2194,32 @@ class InputCaptureSession:
 
         An activation that no wait has returned yet is forgotten, so
         :meth:`wait_for_activation` answers only for what happens after the
-        next :meth:`enable`.
+        next :meth:`enable`. A ``Disable`` that *fails outright* is the one
+        exception: the portal refused it and changed nothing, capture may
+        well still be live, and the unread activation carries the
+        ``activation_id`` :meth:`release` needs -- so nothing is forgotten
+        then.
         """
-        # The forget runs in a finally: a Disable whose reply misses the
-        # deadline may have been processed by the portal all the same, and
-        # the stale pre-disable activation it should have cleared would then
-        # be handed to the first wait after the next Enable as if the new
-        # state had triggered it. Forgetting is safe whether or not the
-        # portal acted -- losing an activation degrades to re-waiting,
-        # inventing one does not degrade at all.
+        # Three outcomes, three cleanups. Success: the portal has acted,
+        # and by reply order every pre-disable signal has arrived --
+        # forget them. Timeout: the portal may have processed the call all
+        # the same, so what is stored is forgotten just as eagerly
+        # (losing an activation degrades to re-waiting, inventing one does
+        # not degrade at all) -- but with no reply there is no order
+        # anchor, and a pre-disable Activated can still be in flight past
+        # this forget; `enable` closes that hole by flushing again after
+        # its own reply, which IS ordered after every such signal.
+        # Definite failure: the portal refused and did nothing, so the
+        # activation is kept -- forgetting it would lose `release`'s
+        # activation_id while the capture is possibly still live, leaving
+        # close() as the only way to hand the input back.
         try:
             self._plain_call("Disable", timeout=timeout)
-        finally:
+        except PortalTimeoutError:
             self._forget_activations()
+            self._flush_after_enable = True
+            raise
+        self._forget_activations()
 
     def release(
         self,
@@ -2561,11 +2626,14 @@ class InputCaptureSession:
                 # close -- the same reasoning `_request` gives for its
                 # Request.Close on an unanswered call. The token-derived
                 # path is the cleanup address of last resort here exactly
-                # as it is for an unreadable reply.
-                _close_session(
+                # as it is for an unreadable reply. Abandoned rather than
+                # closed synchronously: the portal just spent the whole
+                # deadline not answering, and `_close_session` would wait
+                # on it again -- for GDBus's own 25 seconds -- before this
+                # raise could reach the caller.
+                _abandon_session(
                     connection,
                     Gio,
-                    GLib,
                     busname,
                     _derived_session_path(connection, session_handle_token),
                 )

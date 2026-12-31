@@ -156,38 +156,53 @@ def test_the_receiver_recipe_receives(capsys: pytest.CaptureFixture[str]) -> Non
     # before connecting leaves the thread behind, which is why it is a daemon
     # and the join has one.
     clients: list[eis.Client] = []
+    worker_failure: list[BaseException] = []
 
     def serve() -> None:
-        moved = False
-        while (
-            not moved and select.select([server.fd], [], [], 5 if clients else None)[0]
-        ):
-            server.dispatch()
-            for event in server.events:
-                if event.event_type is eis.EventType.CLIENT_CONNECT:
-                    event.client.connect()
-                    clients.append(event.client)
-                    seat = event.client.new_seat("example-seat")
-                    seat.configure_capabilities((eis.DeviceCapability.POINTER,))
-                    seat.add()
-                elif event.event_type is eis.EventType.SEAT_BIND:
-                    assert event.seat is not None
-                    device = event.seat.new_device()
-                    device.configure(
-                        name="example-pointer",
-                        capabilities=(eis.DeviceCapability.POINTER,),
-                    )
-                    device.add()
-                    device.resume()
-                    device.start_emulating().pointer_motion(3, 4).frame()
-                    moved = True
-        for client in clients:
-            client.disconnect()
+        try:
+            moved = False
+            while (
+                not moved
+                and select.select([server.fd], [], [], 5 if clients else None)[0]
+            ):
+                server.dispatch()
+                for event in server.events:
+                    if event.event_type is eis.EventType.CLIENT_CONNECT:
+                        event.client.connect()
+                        clients.append(event.client)
+                        seat = event.client.new_seat("example-seat")
+                        seat.configure_capabilities((eis.DeviceCapability.POINTER,))
+                        seat.add()
+                    elif event.event_type is eis.EventType.SEAT_BIND:
+                        assert event.seat is not None
+                        device = event.seat.new_device()
+                        device.configure(
+                            name="example-pointer",
+                            capabilities=(eis.DeviceCapability.POINTER,),
+                        )
+                        device.add()
+                        device.resume()
+                        device.start_emulating().pointer_motion(3, 4).frame()
+                        moved = True
+        except BaseException as exc:  # noqa: BLE001 - reported after the join
+            worker_failure.append(exc)
+        finally:
+            # In a finally so a worker that failed still hangs up: the
+            # recipe below blocks in select() until the server does, so a
+            # skipped disconnect left exec() waiting forever and the
+            # bounded join was never even reached -- a worker failure must
+            # end the test with an error, not hang the suite.
+            for client in clients:
+                client.disconnect()
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     exec(compile(source, "<receiver recipe>", "exec"), namespace)  # noqa: S102
     thread.join(timeout=10)
+    if worker_failure:
+        raise AssertionError(
+            f"the server worker failed: {worker_failure[0]!r}"
+        ) from worker_failure[0]
     # The bound is there so a recipe that never connects cannot hang the
     # suite -- but a bound that simply expires would let such a run reach
     # the output assertion and pass or fail on its own terms, reporting
