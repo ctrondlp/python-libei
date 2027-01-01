@@ -48,7 +48,9 @@ deliberate:
 - The `*_ref()` / `*_unref()` pairs — `CObject` handles those for you.
 - The logging-context accessors and `*_event_type_to_string()`.
 - The NUL-terminated `*_device_text_utf8()` — the `_with_length` form is bound
-  instead, so text containing a NUL is not truncated.
+  instead. The length alone turned out not to make a NUL safe to send — libei
+  marshals the text as a C string whatever the length argument says — so
+  `text_utf8()` refuses one with `ValueError` rather than truncating.
 - `ei_new()` — superseded by `ei_new_sender()` / `ei_new_receiver()`.
 - `*_clock_set_now_func()`.
 

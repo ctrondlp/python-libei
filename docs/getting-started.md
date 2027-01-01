@@ -67,13 +67,19 @@ same regardless of how you got it.
 
 ```python
 import select
+import time
+
 from libei import ei, oeffis
 
 # 1. Ask the portal for permission. The user sees a consent dialog.
+# The deadline is set before the loop, not per wait: a timeout handed to
+# select() afresh each pass is restarted by any event that is not the one
+# being waited for, so a steady trickle of others would wait for ever.
 session = oeffis.Oeffis.create(devices=oeffis.DeviceType.POINTER)
+deadline = time.monotonic() + 30
 while True:
-    ready, _, _ = select.select([session.fd], [], [], 30)
-    if not ready:
+    left = deadline - time.monotonic()
+    if left <= 0 or not select.select([session.fd], [], [], left)[0]:
         raise TimeoutError("portal request timed out")
     if session.dispatch():
         break  # session.eis_fd is now valid
@@ -83,14 +89,19 @@ sender = ei.Sender.create_for_fd(session.eis_fd, name="my-app")
 
 # 3. Ask for a pointer, and wait for the compositor to hand one over.
 device = None
+deadline = time.monotonic() + 30
 while device is None:
-    select.select([sender.fd], [], [], 5)
+    left = deadline - time.monotonic()
+    if left <= 0 or not select.select([sender.fd], [], [], left)[0]:
+        raise TimeoutError("the compositor offered no pointer")
     sender.dispatch()  # events stays empty until dispatch() reads the socket
     for event in sender.events:
         if event.event_type is ei.EventType.SEAT_ADDED:
             event.seat.bind((ei.DeviceCapability.POINTER,))
         elif event.event_type is ei.EventType.DEVICE_RESUMED:
             device = event.device
+        elif event.event_type is ei.EventType.DISCONNECT:
+            raise ConnectionError("the compositor closed the connection")
 
 # 4. Send input.
 device.start_emulating().pointer_motion(5, 0).frame().stop_emulating()

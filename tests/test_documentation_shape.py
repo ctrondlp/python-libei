@@ -99,11 +99,26 @@ def test_examples_wait_for_device_resumed_before_emulating() -> None:
 
 
 def test_examples_pump_dispatch_before_draining_events() -> None:
-    # Context.events drains only what is already queued, so an events loop
-    # with no dispatch() spins on an empty queue forever.
+    # Context.events (and Eis.events) drain only what is already queued, so
+    # an events loop with no dispatch() spins on an empty queue forever.
+    # Module docstrings are checked alongside the README because that is
+    # where this exact rot has now happened twice -- first ei's example,
+    # then eis's, each shipped broken while only the README was guarded.
     blocks = [b for b in _readme_python_blocks() if ".events" in b]
     assert blocks, "expected README examples that iterate .events"
-    for block in blocks:
+    docstring_blocks = []
+    for module_name in _PUBLIC_MODULES:
+        module = importlib.import_module(module_name)
+        example = _docstring_example(module.__doc__ or "")
+        if ".events" in example:
+            docstring_blocks.append(example)
+    # Both protocol-side modules (ei and eis) carry an events loop in their
+    # docstring example; a refactor that drops either loses this guard's
+    # subject, which should fail loudly rather than quietly check less.
+    assert len(docstring_blocks) >= 2, (
+        "expected the ei and eis module docstring examples to iterate .events"
+    )
+    for block in blocks + docstring_blocks:
         assert "dispatch()" in block, (
             "example iterates .events without dispatch(); "
             f"it cannot work as written:\n{block}"

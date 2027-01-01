@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from libei import _capi, ei
+from libei import _capi, ei, eis
 from libei._capi.loader import LibraryNotFoundError
 
 
@@ -212,6 +212,146 @@ def test_seat_bind_passes_one_capability_per_vararg(
         ei.DeviceCapability.KEYBOARD,
         0,
     ]
+
+
+def test_seat_bind_decomposes_an_ord_composite_into_individual_varargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The companion hole to the one the test above pins: the *binding* no
+    # longer ORs anything, but DeviceCapability is an IntFlag, so a caller
+    # writing bind((POINTER | KEYBOARD,)) is writing the most natural thing
+    # the type invites -- and that single composite vararg matched no case
+    # in the C side's switch, silently bound nothing, and left the caller
+    # hanging forever for DEVICE_ADDED. Composites are decomposed into one
+    # member per vararg before the call instead.
+    captured: list[int] = []
+    monkeypatch.setattr(
+        _capi.libei,
+        "seat_bind_capabilities",
+        lambda p, *args: captured.extend(a.value for a in args),
+    )
+    seat = ei.Seat.wrap(0x1)
+    assert seat is not None
+    seat.bind((ei.DeviceCapability.POINTER | ei.DeviceCapability.KEYBOARD,))
+    assert captured == [
+        ei.DeviceCapability.POINTER,
+        ei.DeviceCapability.KEYBOARD,
+        0,
+    ]
+
+
+def test_request_device_and_unbind_decompose_composites_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same variadic contract, same shared helper -- all three seat calls
+    # must send individual members, or the composite silently asks for (or
+    # releases) nothing.
+    captured: dict[str, list[int]] = {"request": [], "unbind": []}
+    monkeypatch.setattr(
+        _capi.libei,
+        "seat_request_device_with_capabilities",
+        lambda p, *args: captured["request"].extend(a.value for a in args),
+    )
+    monkeypatch.setattr(
+        _capi.libei,
+        "seat_unbind_capabilities",
+        lambda p, *args: captured["unbind"].extend(a.value for a in args),
+    )
+    seat = ei.Seat.wrap(0x1)
+    assert seat is not None
+    composite = (ei.DeviceCapability.TOUCH | ei.DeviceCapability.SCROLL,)
+    seat.request_device(composite)
+    seat.unbind(composite)
+    expected = [ei.DeviceCapability.TOUCH, ei.DeviceCapability.SCROLL, 0]
+    assert captured["request"] == expected
+    assert captured["unbind"] == expected
+
+
+def test_capabilities_with_bits_matching_no_member_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The other half of decomposition: silently dropping an unknown bit
+    # would send less than the caller asked for and recreate the hang one
+    # bit at a time, so it raises instead, naming the bits. All three seat
+    # calls share the helper; the C fakes prove none of them was reached.
+    called: list[object] = []
+    for function in (
+        "seat_bind_capabilities",
+        "seat_request_device_with_capabilities",
+        "seat_unbind_capabilities",
+    ):
+        monkeypatch.setattr(_capi.libei, function, lambda p, *a: called.append(a))
+    seat = ei.Seat.wrap(0x1)
+    assert seat is not None
+    beyond_every_member = ei.DeviceCapability(1 << 12)
+    for method in (seat.bind, seat.request_device, seat.unbind):
+        with pytest.raises(ValueError, match=hex(1 << 12)):
+            method((ei.DeviceCapability.POINTER | beyond_every_member,))
+    assert called == []
+
+
+def test_a_bare_device_capability_is_refused_the_same_on_every_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # bind(POINTER) without the tuple: iterating an IntFlag instance only
+    # arrived in Python 3.11, so left to iteration this would quietly work
+    # there and TypeError on 3.10 -- the same call meaning two different
+    # things across supported interpreters. Refused explicitly instead,
+    # with the fix in the message.
+    called: list[object] = []
+    monkeypatch.setattr(
+        _capi.libei, "seat_bind_capabilities", lambda p, *a: called.append(a)
+    )
+    seat = ei.Seat.wrap(0x1)
+    assert seat is not None
+    with pytest.raises(TypeError, match="wrap it in a tuple"):
+        seat.bind(ei.DeviceCapability.POINTER)  # type: ignore[arg-type]
+    # The sibling module's identically named enum is just as bare: a harness
+    # driving both ends has both imported, and a guard checking only this
+    # module's class would let the twin fall through into iteration -- the
+    # exact cross-interpreter divergence being refused.
+    with pytest.raises(TypeError, match="wrap it in a tuple"):
+        seat.bind(eis.DeviceCapability.KEYBOARD)  # type: ignore[arg-type]
+    assert called == []
+
+
+def test_a_zero_capability_decomposes_to_nothing_and_hits_the_empty_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # DeviceCapability(0) has no members to decompose into -- and sent
+    # as-is it would *be* the vararg sentinel, terminating the list before
+    # anything was bound: the same silent hang as the empty tuple, caught
+    # by the same refusal now that decomposition runs first.
+    called: list[object] = []
+    monkeypatch.setattr(
+        _capi.libei, "seat_bind_capabilities", lambda p, *a: called.append(a)
+    )
+    seat = ei.Seat.wrap(0x1)
+    assert seat is not None
+    with pytest.raises(ValueError, match="at least one capability"):
+        seat.bind((ei.DeviceCapability(0),))
+    assert called == []
+
+
+def test_seat_name_is_none_when_the_server_never_sent_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The protocol's seat name event is optional and libei fills in no
+    # default for a seat (unlike a device, which it names "unnamed device"
+    # at creation -- both checked in upstream's source), so against a
+    # server that skips the event ei_seat_get_name() answers NULL. The old
+    # unconditional .decode() turned that into AttributeError -- out of
+    # repr(), of all places.
+    monkeypatch.setattr(_capi.libei, "seat_get_name", lambda p: None)
+    monkeypatch.setattr(_capi.libei, "seat_has_capability", lambda p, c: False)
+    seat = ei.Seat.wrap(0x1)
+    assert seat is not None
+    assert seat.name is None
+    assert "None" in repr(seat)
+    # And a named seat still decodes, so the guard costs the common case
+    # nothing.
+    monkeypatch.setattr(_capi.libei, "seat_get_name", lambda p: b"seat0")
+    assert seat.name == "seat0"
 
 
 def test_context_events_stops_at_null_and_wraps_pointers(
@@ -744,11 +884,9 @@ def test_unknown_event_type_names_the_raw_value(
 # --- text, touch cancel, ping, regions --------------------------------------
 
 
-def test_text_utf8_passes_an_explicit_byte_length(
+def test_text_utf8_counts_bytes_not_characters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Uses ei_device_text_utf8_with_length rather than the NUL-terminated
-    # form, so text containing a NUL isn't silently truncated.
     calls: list[tuple[bytes, int]] = []
     monkeypatch.setattr(
         _capi.libei,
@@ -758,10 +896,30 @@ def test_text_utf8_passes_an_explicit_byte_length(
     device = ei.Device.wrap(0x1)
     assert device is not None
 
-    assert device.text_utf8("héllo\x00after") is device
-    data, length = calls[0]
-    assert data == "héllo\x00after".encode()
-    assert length == len(data) == 12
+    longest = "é" * 127
+    assert device.text_utf8("héllo") is device
+    device.text_utf8(longest)
+    assert calls == [("héllo".encode(), 6), (longest.encode(), 254)]
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        pytest.param("", "not 0", id="empty"),
+        pytest.param("a" * 255, "not 255", id="too-long"),
+        pytest.param("é" * 128, "not 256", id="too-long-in-bytes"),
+        pytest.param("a\0b", "NUL", id="nul"),
+    ],
+)
+def test_text_utf8_refuses_what_libei_would_drop(text: str, message: str) -> None:
+    # libei logs the length faults and sends nothing, and a NUL ends the C
+    # string it copies the text into. Neither reaches the caller, who sees a
+    # call that worked and characters that never arrived. No library call is
+    # stubbed: the refusal has to come before one.
+    device = ei.Device.wrap(0x1)
+    assert device is not None
+    with pytest.raises(ValueError, match=message):
+        device.text_utf8(text)
 
 
 def test_text_keysym_and_touch_cancel_chain(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -17,9 +17,11 @@ peer credential -- which only the socket backend can answer.
 
 from __future__ import annotations
 
+import errno
 import os
 import select
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -150,7 +152,7 @@ def test_pointer_motion_round_trips_through_negotiated_device() -> None:
                 and sender_event.seat is not None
             ):
                 sender_event.seat.bind((ei.DeviceCapability.POINTER,))
-            elif sender_event.event_type is ei.EventType.DEVICE_ADDED:
+            elif sender_event.event_type is ei.EventType.DEVICE_RESUMED:
                 client_device = sender_event.device
                 if client_device is not None and (
                     ei.DeviceCapability.POINTER in client_device.capabilities
@@ -279,7 +281,7 @@ def test_the_accessors_no_other_test_reaches_round_trip() -> None:
             elif kind is ei.EventType.KEYBOARD_MODIFIERS:
                 seen["modifiers"] = sender_event.keyboard_xkb_modifiers
             elif (
-                kind is ei.EventType.DEVICE_ADDED
+                kind is ei.EventType.DEVICE_RESUMED
                 and sender_event.device is not None
                 and not emulated
             ):
@@ -492,7 +494,14 @@ def test_socket_backend_round_trips_and_reports_client_pid() -> None:
         # by then libeis may already have put the socket and its .lock in the
         # dir, so a raise out here would leak the whole thing.
         socket_path = Path(tmpdir, "s")
-        server = eis.Eis.create_for_socket(socket_path)
+        try:
+            server = eis.Eis.create_for_socket(socket_path)
+        except eis.Error as exc:
+            # libeis calls fchmod() on the bound socket, which FreeBSD refuses:
+            # traced with libei 1.6.0 on 15.1.
+            if sys.platform.startswith("freebsd") and exc.errno == errno.EINVAL:
+                pytest.skip("libeis cannot listen on a socket path on FreeBSD")
+            raise
         sender = ei.Sender.create_for_socket(socket_path, name="socket-probe")
 
         deadline = time.monotonic() + 15.0

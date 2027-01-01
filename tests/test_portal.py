@@ -198,6 +198,10 @@ class FakeConnection:
         # Kept separate from `calls`, whose two-tuple shape several tests
         # compare against exactly: (method, bus name, object path, timeout).
         self.call_targets: list[tuple[str, Any, Any, Any]] = []
+        # Calls made through call() rather than call_sync().
+        self.unanswered: list[tuple[str, str, str]] = []
+        # The Gio.DBusCallFlags each call() carried, in the same order.
+        self.unanswered_flags: list[Any] = []
         self._unique_name = unique_name
         self._subscriptions: dict[str, Any] = {}
         self._pending_reply: tuple[str, int, dict[str, Any]] | None = None
@@ -254,6 +258,19 @@ class FakeConnection:
             self._pending_reply = (answer_on, code, results)
         # A Request-returning method replies with its request object path.
         return FakeReply((answer_on,))
+
+    def call(
+        self,
+        bus_name: Any,
+        object_path: Any,
+        interface: Any,
+        method: str,
+        *_a: Any,
+    ) -> None:
+        """Log a call sent without waiting for its reply."""
+        self.unanswered.append((interface, method, object_path))
+        # (parameters, reply_type, flags, ...) follow the method name.
+        self.unanswered_flags.append(_a[2] if len(_a) > 2 else None)
 
     def signal_subscribe(
         self,
@@ -318,7 +335,7 @@ def install_fake_gi(connection: Any = None) -> Any:
 
     Gio = types.ModuleType("gi.repository.Gio")
     Gio.BusType = types.SimpleNamespace(SESSION=1)  # type: ignore[attr-defined]
-    Gio.DBusCallFlags = types.SimpleNamespace(NONE=0)  # type: ignore[attr-defined]
+    Gio.DBusCallFlags = types.SimpleNamespace(NONE=0, NO_AUTO_START=2)  # type: ignore[attr-defined]
     Gio.DBusSignalFlags = types.SimpleNamespace(NONE=0)  # type: ignore[attr-defined]
     # 24 is G_IO_ERROR_TIMED_OUT, the code a real call_sync() raises in the
     # g-io-error-quark domain when its reply never comes.
@@ -496,6 +513,35 @@ def test_persist_mode_and_restore_token_round_trip() -> None:
     assert select[1][-1]["restore_token"].value == "tok-old"
     # Single-use: the fresh token replaces the one that was presented.
     assert session.restore_token == "tok-next"
+
+
+@pytest.mark.parametrize("bad", [123, True, ("tok",)])
+def test_a_non_string_restore_token_raises_typed_and_closes_the_session(
+    bad: Any,
+) -> None:
+    # restore_token is annotated `str | None` and documented as the thing a
+    # caller stores and hands back next run, so a non-string from the
+    # portal either crashed that later negotiation (packing the `s`
+    # variant) or poisoned the caller's token store -- the one
+    # portal-supplied value still stored unvalidated. It now raises the
+    # family's typed error, from inside the region whose failures close
+    # the approved session.
+    connection = FakeConnection(
+        responses={
+            "CreateSession": (0, {"session_handle": "/session/1"}),
+            "SelectDevices": (0, {}),
+            "Start": (0, {"devices": 2, "restore_token": bad}),
+        }
+    )
+    with install_fake_gi(connection):
+        with pytest.raises(portal.PortalProtocolError) as excinfo:
+            portal.RemoteDesktopSession.negotiate(
+                connection=connection,
+                persist_mode=portal.PersistMode.UNTIL_REVOKED,
+            )
+    assert excinfo.value.step == "Start"
+    assert excinfo.value.detail is not None
+    assert _closed_sessions(connection) == ["/session/1"]
 
 
 def test_devices_bitmask_is_forwarded_to_select_devices() -> None:
@@ -1099,6 +1145,103 @@ def test_a_timed_out_request_closes_the_portal_session() -> None:
     assert _closed_sessions(connection) == ["/session/1"]
 
 
+def _closed_requests(connection: FakeConnection) -> list[str]:
+    """The request paths Request.Close() was sent to."""
+    return [
+        path
+        for interface, method, path in connection.unanswered
+        if (interface, method) == (portal._REQUEST_INTERFACE, "Close")
+    ]
+
+
+def _start_request_path(connection: FakeConnection) -> str:
+    """The request path Start's own handle_token gives."""
+    parameters = next(c[1] for c in connection.calls if c[0] == "Start")
+    token = parameters[-1]["handle_token"].value
+    sender = connection._escaped_sender()
+    return f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+
+
+@pytest.mark.parametrize("ending", [None, KeyboardInterrupt])
+def test_an_unanswered_request_is_cancelled(
+    ending: type[BaseException] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Closing the session is not enough: the request is an object of its own,
+    # and the dialog it put up could still be approved by a user looking at
+    # it after the caller had given up.
+    connection = _SilentAfterCreateConnection()
+    if ending is not None:
+
+        def interrupted(_loop: Any) -> None:
+            raise ending
+
+        monkeypatch.setattr(FakeMainLoop, "run", interrupted)
+    # CreateSession is answered during the call, so only Start reaches run().
+    with install_fake_gi(connection):
+        with pytest.raises(ending or portal.PortalTimeoutError):
+            portal.RemoteDesktopSession.negotiate(connection=connection, timeout=0.01)
+    assert _closed_requests(connection) == [_start_request_path(connection)]
+    # NO_AUTO_START: the Close goes to the portal's well-known name, and a
+    # plain call would respawn a portal that had died rather than merely
+    # failing to deliver.
+    assert connection.unanswered_flags == [2]
+
+
+def test_a_request_whose_call_times_out_is_cancelled_too() -> None:
+    # No reply means no handle, but the portal may have taken the call all
+    # the same, so the path the handle_token gives is the one to close.
+    class StartNeverReplies(_SilentAfterCreateConnection):
+        def call_sync(self, *args: Any) -> FakeReply:
+            reply = super().call_sync(*args)
+            if args[3] == "Start":
+                raise FakeGLibError(
+                    "Timeout was reached", domain="g-io-error-quark", code=24
+                )
+            return reply
+
+    connection = StartNeverReplies()
+    with install_fake_gi(connection):
+        with pytest.raises(portal.PortalTimeoutError):
+            portal.RemoteDesktopSession.negotiate(connection=connection)
+    assert _closed_requests(connection) == [_start_request_path(connection)]
+
+
+def test_an_answered_request_is_not_cancelled() -> None:
+    # The portal removes a request once it has answered; closing it then
+    # would only earn an error reply.
+    connection = FakeConnection(responses={"CreateSession": (1, {})})
+    with install_fake_gi(connection):
+        with pytest.raises(portal.PortalDeniedError):
+            portal.RemoteDesktopSession.negotiate(connection=connection)
+        answered = FakeConnection()
+        portal.RemoteDesktopSession.negotiate(connection=answered)
+    assert connection.unanswered == []
+    # The success path closes nothing either: every one of its requests was
+    # answered. Asserted on its own connection, so a Close sneaking into the
+    # happy path cannot hide behind the denied one's bookkeeping.
+    assert answered.unanswered == []
+
+
+def test_a_failed_request_call_sends_no_close() -> None:
+    # ServiceUnknown and friends mean the method call itself failed: no
+    # request object was ever created, so there is nothing to close -- and
+    # a Close fired anyway, addressed to the portal's well-known name,
+    # could D-Bus-activate a portal that has just died.
+    class FailingStartConnection(FakeConnection):
+        def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
+            if args[3] == "Start":
+                raise FakeGLibError("The name is not activatable")
+            return super().call_sync(*args, **kwargs)
+
+    connection = FailingStartConnection()
+    with install_fake_gi(connection):
+        with pytest.raises(portal.PortalError):
+            portal.RemoteDesktopSession.negotiate(connection=connection)
+    assert _closed_requests(connection) == []
+    # The approved session itself is still cleaned up, as ever.
+    assert _closed_sessions(connection)
+
+
 def test_a_failed_connect_to_eis_closes_the_portal_session() -> None:
     # The last step, and the one with no Request of its own: a session that
     # was fully approved and then failed to hand back an EIS fd is still a
@@ -1282,15 +1425,25 @@ def test_a_successful_negotiation_closes_nothing() -> None:
     assert _closed_sessions(connection) == ["/session/1"]
 
 
-def test_a_missing_session_handle_raises_portal_error() -> None:
+def test_a_missing_session_handle_raises_portal_error_and_closes() -> None:
     # Approved, but with nothing to address the rest of the sequence to.
     # A direct index would raise KeyError straight past `except PortalError`.
     connection = FakeConnection(responses={"CreateSession": (0, {})})
     with install_fake_gi(connection):
         with pytest.raises(portal.PortalError, match="session_handle"):
             portal.RemoteDesktopSession.negotiate(connection=connection)
-    # And nothing to close: no handle means no session to end.
-    assert _closed_sessions(connection) == []
+    # This used to assert *nothing* was closed, on the reasoning that no
+    # handle means no session. That was wrong: `code == 0` is the portal
+    # saying the user approved and the session was created, so a reply
+    # without a readable handle strands a live remote-control grant for the
+    # rest of the login session. Closed by the path the spec derives from
+    # our own session_handle_token, exactly as the CreateSession2 path does
+    # for the same class of unreadable reply.
+    create = next(call for call in connection.calls if call[0] == "CreateSession")
+    token = create[1][-1]["session_handle_token"].value
+    assert _closed_sessions(connection) == [
+        f"/org/freedesktop/portal/desktop/session/1_99/{token}"
+    ]
 
 
 def test_the_session_is_closed_on_the_bus_name_it_was_negotiated_on() -> None:

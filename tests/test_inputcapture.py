@@ -22,6 +22,7 @@ shapes instead.
 from __future__ import annotations
 
 import contextlib
+import gc
 import os
 import sys
 from typing import Any
@@ -58,18 +59,16 @@ class FakeInputCaptureConnection:
     nothing calls them into being. `pending_activated`/`pending_deactivated`
     simulate the compositor already having decided to fire one: delivered
     the moment something subscribes to the matching (interface, signal,
-    path), the same "fires on subscribe" trick test_portal.py's own
-    FakeConnection uses to prove the raceless subscribe-before-call pattern
-    -- here there is no call to race against, only illustrating that a
-    subscription already in place when the signal fires is what receives
-    it. A test that wants the *timeout* path instead simply leaves both at
-    their default of None; FakeMainLoop.pending_timeout picks up from there
+    path), which is while the session is being built, so before any wait. A
+    test that needs a signal at some later point fires it with
+    `_emit_capture`. One that wants the *timeout* path leaves both at their
+    default of None; FakeMainLoop.pending_timeout picks up from there
     exactly as it does for every other timeout test in this package.
 
     Both fire on the **portal's** object path, carrying the session handle
     as the signal's first argument, because that is what a real portal
-    does -- see `_wait_for_signal`'s docstring for what modelling this
-    wrongly hid. `signal_session_handle` overrides that first argument
+    does -- see `InputCaptureSession._subscribe`'s docstring for what
+    modelling this wrongly hid. `signal_session_handle` overrides that first argument
     alone, so a test can deliver a *different* session's activation to a
     subscriber and prove it is ignored.
     """
@@ -101,6 +100,10 @@ class FakeInputCaptureConnection:
         self.version = version
         self.fd_responses = fd_responses or {"ConnectToEIS": _fresh_fd()}
         self.calls: list[tuple[str, Any]] = []
+        self.unanswered: list[tuple[str, str, str]] = []
+        # The flags each no-reply call was sent with, in `unanswered` order --
+        # how a test tells a NO_AUTO_START Close from a plain one.
+        self.unanswered_flags: list[Any] = []
         self.call_targets: list[tuple[str, Any, Any, Any]] = []
         self._unique_name = unique_name
         self._subscriptions: dict[tuple[str, str, str], Any] = {}
@@ -121,12 +124,24 @@ class FakeInputCaptureConnection:
         # checking *what was subscribed to* after the fact needs a record
         # that survives cleanup.
         self.signal_subscriptions: list[tuple[str, str, str]] = []
+        # The arg0 filter each signal was subscribed with, by signal name.
+        self.arg0_filters: dict[str, Any] = {}
 
     def get_unique_name(self) -> str:
         return self._unique_name
 
     def _escaped_sender(self) -> str:
         return self._unique_name[1:].replace(".", "_")
+
+    def call(self, *args: Any) -> None:
+        """Log a call sent without waiting for its reply.
+
+        (interface, method, object path) -- the same triple test_portal's
+        FakeConnection records, so an assertion here can say WHICH request
+        a Close was addressed to, not only that one was sent.
+        """
+        self.unanswered.append((args[2], args[3], args[1]))
+        self.unanswered_flags.append(args[6] if len(args) > 6 else None)
 
     def call_sync(
         self,
@@ -178,6 +193,7 @@ class FakeInputCaptureConnection:
     ) -> int:
         key = (iface, signal, path)
         self.signal_subscriptions.append(key)
+        self.arg0_filters[signal] = arg0
         self._subscriptions[key] = callback
         self._next_subscription_id += 1
         self._subscription_paths[self._next_subscription_id] = key
@@ -229,7 +245,8 @@ class FakeInputCaptureConnection:
 
     def signal_unsubscribe(self, subscription_id: int) -> None:
         key = self._subscription_paths.pop(subscription_id, None)
-        if key is not None:
+        # A later subscription to the same signal outlives this one.
+        if key is not None and key not in self._subscription_paths.values():
             self._subscriptions.pop(key, None)
 
     def call_with_unix_fd_list_sync(
@@ -576,6 +593,13 @@ def test_an_interrupted_consent_dialog_closes_the_portal_session() -> None:
         with pytest.raises(KeyboardInterrupt):
             portal.InputCaptureSession.negotiate(connection=connection)
     assert ("Close", None) in [(c[0], c[1]) for c in connection.calls]
+    [(interface, method, path)] = connection.unanswered
+    assert (interface, method) == (portal._REQUEST_INTERFACE, "Close")
+    # Addressed to the interrupted Start's own request path -- a Close sent
+    # to any other handle would leave the real dialog standing.
+    assert path.startswith(
+        f"/org/freedesktop/portal/desktop/request/{connection._escaped_sender()}/"
+    )
 
 
 # -- zones() / set_pointer_barriers() ----------------------------------------
@@ -1075,7 +1099,7 @@ def test_wait_for_activation_subscribes_on_the_portal_not_the_session() -> None:
     # portal emits Activated on its own object, never on the session's, so
     # a subscription filtered to the session handle hears nothing at all --
     # identical, from the caller's side, to a compositor that never fires.
-    # See _wait_for_signal's docstring.
+    # See InputCaptureSession._subscribe's docstring.
     connection = FakeInputCaptureConnection()
     with install_fake_gi(connection):
         session = portal.InputCaptureSession.negotiate(connection=connection)
@@ -1303,10 +1327,12 @@ def test_a_failed_session_close_does_not_propagate() -> None:
 
 def test_a_closed_session_ends_wait_for_activation_rather_than_hanging() -> None:
     # The compositor-disconnect case: Session.Closed fires when the portal
-    # or compositor ends the session from its side. Before the Closed
-    # subscription existed, a wait with timeout=None on such a session
+    # or compositor ends the session from its side. Before anything
+    # subscribed to Closed, a wait with timeout=None on such a session
     # blocked forever -- indistinguishable from a barrier nobody had
-    # crossed yet.
+    # crossed yet. (The fake delivers this one at subscribe time, i.e.
+    # during negotiation, so what this now exercises is the entry check on
+    # the recorded flag; the mid-loop delivery has its own test below.)
     connection = FakeInputCaptureConnection(pending_closed=True)
     with install_fake_gi(connection):
         session = portal.InputCaptureSession.negotiate(connection=connection)
@@ -1339,38 +1365,165 @@ def test_closed_is_subscribed_on_the_session_path_not_the_portal() -> None:
     assert subscribed == {connection.session_handle}
 
 
-def test_every_wait_subscription_is_unsubscribed_again() -> None:
-    # Both the signal's own subscription and the Closed one: a leak here
-    # means a long-running capture loop accumulates one dead subscription
-    # per activation cycle.
+def _emit_capture(
+    connection: FakeInputCaptureConnection, signal: str, activation_id: int
+) -> None:
+    """Fire Activated or Deactivated into the session's subscription."""
+    key = (portal._INPUT_CAPTURE, signal, portal._OBJECT_PATH)
+    connection._emit_session_signal(
+        connection._subscriptions[key], signal, {"activation_id": activation_id}
+    )
+
+
+def test_waiting_adds_no_subscription_and_close_removes_every_one() -> None:
+    # They live in GLib's shared session-bus singleton: one per wait would
+    # pile up over a long capture loop, and one left by close() would be
+    # dispatched into for the life of the process.
     connection = FakeInputCaptureConnection(pending_activated={"activation_id": 1})
     with install_fake_gi(connection):
         session = portal.InputCaptureSession.negotiate(connection=connection)
+        standing = dict(connection._subscriptions)
         session.wait_for_activation(timeout=1.0)
-    live = [k for k in connection._subscriptions if k[1] in ("Activated", "Closed")]
-    assert live == []
-
-
-def test_a_session_closed_mid_wait_still_cleans_up_its_subscriptions() -> None:
-    connection = FakeInputCaptureConnection(pending_closed=True)
-    with install_fake_gi(connection):
-        session = portal.InputCaptureSession.negotiate(connection=connection)
-        with pytest.raises(portal.PortalSessionClosedError):
-            session.wait_for_activation(timeout=None)
-    live = [k for k in connection._subscriptions if k[1] in ("Activated", "Closed")]
-    assert live == []
+        with pytest.raises(portal.PortalTimeoutError):
+            session.wait_for_deactivation(timeout=1.0)
+        assert connection._subscriptions == standing
+        assert session._listeners == []
+        session.close()
+    assert connection._subscriptions == {}
 
 
 def test_repeated_activation_cycles_each_get_their_own_signal() -> None:
-    # A capture loop waits, releases, waits again -- each wait is its own
-    # subscription, delivered its own payload, with nothing carried over.
-    connection = FakeInputCaptureConnection(pending_activated={"activation_id": 1})
+    connection = FakeInputCaptureConnection()
+    seen = []
     with install_fake_gi(connection):
         session = portal.InputCaptureSession.negotiate(connection=connection)
-        first = session.wait_for_activation(timeout=1.0)
-        connection._pending_activated = {"activation_id": 2}
-        second = session.wait_for_activation(timeout=1.0)
-    assert (first.activation_id, second.activation_id) == (1, 2)
+        for activation_id in (1, 2):
+            _emit_capture(connection, "Activated", activation_id)
+            seen.append(session.wait_for_activation(timeout=1.0).activation_id)
+            _emit_capture(connection, "Deactivated", activation_id)
+            seen.append(session.wait_for_deactivation(timeout=1.0))
+    assert seen == [1, 1, 2, 2]
+
+
+@pytest.mark.parametrize(
+    ("arrived", "waits"),
+    [
+        pytest.param("A1", {"A": 1, "D": None}, id="activated-before-the-wait"),
+        pytest.param("A1 D1", {"A": 1, "D": 1}, id="over-before-the-wait"),
+        pytest.param("A1 D1 A2", {"A": 2, "D": None}, id="superseded-and-active"),
+        pytest.param("A1 D1 A2 D2", {"A": 2, "D": 2}, id="superseded-and-over"),
+        pytest.param("D1 A2", {"D": 1, "A": 2}, id="ended-and-another-began"),
+        pytest.param("D1 A2 D2", {"D": 2, "A": None}, id="another-came-and-went"),
+    ],
+)
+def test_signals_that_arrive_between_waits_are_not_lost(
+    arrived: str, waits: dict[str, int | None]
+) -> None:
+    # Each wait used to subscribe for itself, so anything the compositor sent
+    # while the caller was busy -- between enable() and the wait, or while it
+    # was still reading the captured input -- reached nobody, and the next
+    # wait blocked on something that had already happened. `waits` is the
+    # order the caller waits in, and None is a wait that times out: a
+    # deactivation left over from an earlier capture must not end this one.
+    names = {"A": "Activated", "D": "Deactivated"}
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        for event in arrived.split():
+            _emit_capture(connection, names[event[0]], int(event[1]))
+        for kind, expected in waits.items():
+            try:
+                if kind == "A":
+                    got = session.wait_for_activation(timeout=1.0).activation_id
+                else:
+                    got = session.wait_for_deactivation(timeout=1.0)
+            except portal.PortalTimeoutError:
+                got = None
+            assert got == expected, kind
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        pytest.param(lambda s: s.disable(), id="disable"),
+        pytest.param(lambda s: s.set_pointer_barriers([], 1), id="barriers"),
+    ],
+)
+def test_stopping_capture_forgets_an_activation_nobody_waited_for(stop: Any) -> None:
+    # Handed to the first wait after the next enable(), it read as the new
+    # barriers being crossed, and no Deactivated ever followed it.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        session.enable()
+        _emit_capture(connection, "Activated", 1)
+        standing = set(connection._subscriptions)
+        before = set(connection._subscription_paths)
+        stop(session)
+        # One still queued inside GLib is dropped with the subscription it
+        # matched, so that one has to have been replaced.
+        assert len(before - set(connection._subscription_paths)) == 1
+        assert len(connection._subscription_paths) == len(before)
+        assert set(connection._subscriptions) == standing
+        session.enable()
+        with pytest.raises(portal.PortalTimeoutError):
+            session.wait_for_activation(timeout=1.0)
+        _emit_capture(connection, "Activated", 2)
+        assert session.wait_for_activation(timeout=1.0).activation_id == 2
+        session.close()
+    assert connection._subscriptions == {}
+
+
+def test_stopping_capture_from_a_callback_reaches_the_wait_in_flight() -> None:
+    # The wait has its own copy of the activation by the time the callback
+    # stops capture, and must go on waiting rather than answer with it.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+
+        def stopped() -> None:
+            _emit_capture(connection, "Activated", 1)
+            session.disable()
+
+        FakeMainLoop.inject_before_timeout = stopped
+        with pytest.raises(portal.PortalTimeoutError):
+            session.wait_for_activation(timeout=5.0)
+        assert session._waiting == []
+
+        def restarted() -> None:
+            stopped()
+            _emit_capture(connection, "Activated", 2)
+
+        FakeMainLoop.inject_before_timeout = restarted
+        assert session.wait_for_activation(timeout=5.0).activation_id == 2
+
+
+def test_stopping_capture_keeps_a_deactivation() -> None:
+    # It may be the end of the capture the caller is reading right now.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        _emit_capture(connection, "Activated", 1)
+        session.wait_for_activation(timeout=1.0)
+        _emit_capture(connection, "Deactivated", 1)
+        session.disable()
+        assert session.wait_for_deactivation(timeout=1.0) == 1
+
+
+@pytest.mark.parametrize("inner", ["wait_for_activation", "wait_for_deactivation"])
+def test_a_wait_inside_another_does_not_take_its_signal(inner: str) -> None:
+    # A GLib callback that waits on the session the outer wait is for.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+
+        def nested() -> None:
+            _emit_capture(connection, "Activated", 7)
+            _emit_capture(connection, "Deactivated", 7)
+            getattr(session, inner)(timeout=1.0)
+
+        FakeMainLoop.inject_before_timeout = nested
+        assert session.wait_for_activation(timeout=5.0).activation_id == 7
 
 
 def test_an_activation_payload_without_an_id_defaults_to_zero() -> None:
@@ -1384,3 +1537,343 @@ def test_an_activation_payload_without_an_id_defaults_to_zero() -> None:
     assert activation == portal.Activation(
         activation_id=0, cursor_position=None, barrier_id=None
     )
+
+
+def _emit_closed(connection: FakeInputCaptureConnection) -> None:
+    """Fire Session.Closed into the session's standing subscription.
+
+    What a real portal does when the compositor ends the session -- the
+    emission reaches whatever is subscribed at that moment, which since the
+    subscription became session-lifetime is exactly one callback, wait in
+    flight or not.
+    """
+    key = (portal._SESSION_INTERFACE, "Closed", connection.session_handle)
+    connection._subscriptions[key](
+        None, None, connection.session_handle, None, "Closed", FakeReply(({},))
+    )
+
+
+def test_a_session_closed_between_waits_fails_the_next_wait_immediately() -> None:
+    # The hole the standing subscription closes: the per-wait Closed
+    # subscription existed only while a wait ran, and D-Bus replays nothing
+    # to a late subscriber -- so a session closed *between* waits left the
+    # next wait_for_activation(timeout=None) blocking forever on a session
+    # that no longer existed, with no liveness check to catch it first.
+    # timeout=None is safe to use here precisely because the check precedes
+    # any loop: were it to regress, FakeMainLoop.run() raises its "run()
+    # called before a synchronous quit()" AssertionError rather than
+    # hanging the suite quietly.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        _emit_closed(connection)  # no wait is outstanding
+        with pytest.raises(portal.PortalSessionClosedError) as activated:
+            session.wait_for_activation(timeout=None)
+        with pytest.raises(portal.PortalSessionClosedError) as deactivated:
+            session.wait_for_deactivation(timeout=None)
+    assert activated.value.step == "Activated"
+    assert deactivated.value.step == "Deactivated"
+
+
+def test_a_closed_dispatched_on_the_waits_first_iteration_ends_it() -> None:
+    # The real-GLib shape of the between-waits case: GDBus matches the
+    # standing subscription when the message *arrives* (in its worker
+    # thread), but the callback is dispatched only when something iterates
+    # the default main context -- which, with no wait in flight, is the
+    # next wait's own loop. The fake models exactly that by delivering the
+    # emission inside run(), just before the timeout source would fire: the
+    # wait must end session-closed, not timed out, which is what the
+    # listener registered by the wait is for.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        FakeMainLoop.inject_before_timeout = lambda: _emit_closed(connection)
+        with pytest.raises(portal.PortalSessionClosedError) as excinfo:
+            session.wait_for_activation(timeout=5.0)
+    assert excinfo.value.step == "Activated"
+
+
+def test_closing_the_session_during_a_wait_ends_the_wait() -> None:
+    # close() from a GLib callback, which the wait's own loop dispatches. The
+    # portal answers a Session.Close() with no Closed of its own, so the wait
+    # used to run on to its timeout -- forever, by default.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        FakeMainLoop.inject_before_timeout = session.close
+        with pytest.raises(portal.PortalSessionClosedError):
+            session.wait_for_activation(timeout=5.0)
+        with pytest.raises(portal.PortalSessionClosedError):
+            session.wait_for_deactivation(timeout=5.0)
+
+
+def test_a_portal_that_leaves_the_bus_ends_the_wait() -> None:
+    # A portal that crashes sends no Closed; only the bus says it is gone.
+    connection = FakeInputCaptureConnection()
+    path = "/org/freedesktop/DBus"
+    key = ("org.freedesktop.DBus", "NameOwnerChanged", path)
+
+    def crash() -> None:
+        connection._subscriptions[key](
+            None, None, path, None, key[1], FakeReply((portal._BUS_NAME, ":1.7", ""))
+        )
+
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        # Unfiltered, any program leaving the bus would end the session.
+        assert connection.arg0_filters["NameOwnerChanged"] == portal._BUS_NAME
+        FakeMainLoop.inject_before_timeout = crash
+        with pytest.raises(portal.PortalSessionClosedError):
+            session.wait_for_activation(timeout=5.0)
+
+
+def test_close_unsubscribes_the_standing_closed_subscription() -> None:
+    # The subscription lives in GLib's shared session-bus singleton, so one
+    # left behind would be dispatched into for the life of the process.
+    # close() ends it with the session it watches, and stays idempotent --
+    # the second close must not unsubscribe (or fail on) an id already gone.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        key = (portal._SESSION_INTERFACE, "Closed", connection.session_handle)
+        assert key in connection._subscriptions
+        session.close()
+        assert key not in connection._subscriptions
+        session.close()  # idempotent
+
+
+# -- malformed CreateSession2 replies ------------------------------------------
+
+
+class RawCreateSession2Connection(FakeInputCaptureConnection):
+    """``CreateSession2`` answers with a verbatim payload the test dictates.
+
+    The same job ``RawResponseConnection`` does in test_portal.py for
+    Request Responses: hand ``negotiate()`` a reply a spec-conforming
+    portal cannot send.
+    """
+
+    def __init__(self, raw: Any, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._raw = raw
+
+    def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
+        if args[3] == "CreateSession2":
+            self.calls.append((args[3], args[4].value))
+            self.call_targets.append((args[3], args[0], args[1], args[7]))
+            return FakeReply(self._raw)
+        return super().call_sync(*args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param((), id="empty-tuple"),
+        pytest.param(({}, {}), id="two-element"),
+        pytest.param(("not-a-dict",), id="non-dict-results"),
+        pytest.param(({},), id="missing-session-handle"),
+        pytest.param(({"session_handle": 7},), id="non-str-session-handle"),
+    ],
+)
+def test_a_malformed_create_session2_reply_raises_typed_and_closes(raw: Any) -> None:
+    # CreateSession2's reply was the last one still unpacked on faith: a
+    # wrong-arity tuple raised bare ValueError and a non-dict results bare
+    # AttributeError, both past `except PortalError` -- and both *before*
+    # the cleanup-guarded region, stranding the session the returned call
+    # had already created server-side. Now the typed error of the family,
+    # and the close goes out first.
+    connection = RawCreateSession2Connection(raw)
+    with install_fake_gi(connection):
+        with pytest.raises(portal.PortalProtocolError) as excinfo:
+            portal.InputCaptureSession.negotiate(connection=connection)
+    assert excinfo.value.step == "CreateSession2"
+    assert excinfo.value.payload == raw
+    # With the reply unreadable there is no returned handle to close by, so
+    # the close is addressed to the session path the portal spec derives
+    # from our own session_handle_token -- the one address that exists
+    # independently of the reply.
+    create = next(c for c in connection.calls if c[0] == "CreateSession2")
+    (options,) = create[1]
+    token = options["session_handle_token"].value
+    closes = [t for t in connection.call_targets if t[0] == "Close"]
+    assert [t[2] for t in closes] == [
+        f"/org/freedesktop/portal/desktop/session/1_99/{token}"
+    ]
+
+
+# -- a malformed restore_token --------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [123, True, ("tok",)])
+def test_a_non_string_restore_token_raises_typed_and_closes(bad: Any) -> None:
+    # restore_token is annotated `str | None` and documented as the thing a
+    # caller stores and hands back on the next negotiation -- so an
+    # off-spec value here either crashed that later run (packing the `s`
+    # variant) or poisoned the caller's token store. It was the one
+    # portal-supplied value still stored unvalidated; now it fails like the
+    # other value-level checks, and inside the cleanup-guarded region, so
+    # the approved session is still closed on the way out.
+    connection = FakeInputCaptureConnection(
+        responses={"Start": (0, {"capabilities": 3, "restore_token": bad})}
+    )
+    with install_fake_gi(connection):
+        with pytest.raises(portal.PortalProtocolError) as excinfo:
+            portal.InputCaptureSession.negotiate(
+                connection=connection,
+                persist_mode=portal.PersistMode.UNTIL_REVOKED,
+            )
+    assert excinfo.value.step == "Start"
+    assert excinfo.value.detail is not None
+    assert ("Close", None) in [(c[0], c[1]) for c in connection.calls]
+
+
+def test_an_abandoned_session_unsubscribes_when_collected() -> None:
+    # The weak callbacks let a never-closed session be collected, and its
+    # finalizer takes the subscriptions with it: left behind on GLib's
+    # shared connection, the bus would dispatch every later capture signal
+    # into dead closures for the life of the process, and each abandoned
+    # session would hold four match rules against dbus-daemon's
+    # per-connection quota.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        os.close(session.eis_fd)  # claim the fd; __del__ then has nothing to do
+        assert connection._subscriptions
+        del session
+        gc.collect()
+    assert connection._subscriptions == {}
+
+
+def test_a_timed_out_disable_still_forgets_the_unread_activation() -> None:
+    # The portal can process a Disable whose reply misses the deadline, so
+    # the forget must not be skipped on the raise: kept, the pre-disable
+    # activation would be handed to the first wait after the next Enable as
+    # if the new state had triggered it.
+    class DisableTimesOut(FakeInputCaptureConnection):
+        def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
+            if args[3] == "Disable":
+                raise FakeGLibError(
+                    "Timeout was reached", domain="g-io-error-quark", code=24
+                )
+            return super().call_sync(*args, **kwargs)
+
+    connection = DisableTimesOut()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        session.enable()
+        _emit_capture(connection, "Activated", 1)
+        with pytest.raises(portal.PortalTimeoutError):
+            session.disable(timeout=0.5)
+        session.enable()
+        with pytest.raises(portal.PortalTimeoutError):
+            session.wait_for_activation(timeout=1.0)
+        _emit_capture(connection, "Activated", 2)
+        assert session.wait_for_activation(timeout=1.0).activation_id == 2
+        session.close()
+
+
+def test_a_failed_disable_keeps_the_unread_activation() -> None:
+    # AccessDenied means the portal refused and changed nothing: capture
+    # may well still be live, and the unread activation carries the
+    # activation_id release() needs -- forgetting it would leave close()
+    # as the only way to hand the input back. Only success and timeout
+    # invalidate; a definite failure preserves.
+    class DisableFails(FakeInputCaptureConnection):
+        def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
+            if args[3] == "Disable":
+                raise FakeGLibError(
+                    "GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: no",
+                    domain="g-dbus-error-quark",
+                    code=9,
+                )
+            return super().call_sync(*args, **kwargs)
+
+    connection = DisableFails()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        session.enable()
+        _emit_capture(connection, "Activated", 7)
+        with pytest.raises(portal.PortalError) as failure:
+            session.disable(timeout=0.5)
+        assert not isinstance(failure.value, portal.PortalTimeoutError)
+        assert session.wait_for_activation(timeout=1.0).activation_id == 7
+        session.close()
+
+
+def test_an_activation_arriving_after_a_timed_out_disable_is_flushed() -> None:
+    # A Disable whose reply misses its deadline has no order anchor: a
+    # pre-disable Activated can arrive AFTER that call's own forget, and
+    # the replacement subscription stores it. The Enable reply is the
+    # first moment provably ordered after every such signal -- the portal
+    # emitted it before answering the Disable, and answered the Disable
+    # before answering the Enable -- so enable() flushes again then, and
+    # the wait after it answers only for a crossing after that Enable.
+    class DisableTimesOut(FakeInputCaptureConnection):
+        def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
+            if args[3] == "Disable":
+                raise FakeGLibError(
+                    "Timeout was reached", domain="g-io-error-quark", code=24
+                )
+            return super().call_sync(*args, **kwargs)
+
+    connection = DisableTimesOut()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        session.enable()
+        with pytest.raises(portal.PortalTimeoutError):
+            session.disable(timeout=0.5)
+        # The late pre-disable signal, landing on the replacement
+        # subscription that disable()'s own forget installed.
+        _emit_capture(connection, "Activated", 1)
+        session.enable()
+        with pytest.raises(portal.PortalTimeoutError):
+            session.wait_for_activation(timeout=1.0)
+        _emit_capture(connection, "Activated", 2)
+        assert session.wait_for_activation(timeout=1.0).activation_id == 2
+        session.close()
+
+
+def test_a_timed_out_create_session2_closes_without_waiting() -> None:
+    # The portal just spent the caller's whole deadline not answering
+    # CreateSession2, so the cleanup Close must not wait on GDBus's own
+    # 25-second default against the same stuck portal: it is sent with no
+    # reply expected and with NO_AUTO_START, exactly like
+    # _release_request's Request.Close -- same address, same reasons.
+    class CreateSession2TimesOut(FakeInputCaptureConnection):
+        def call_sync(self, *args: Any, **kwargs: Any) -> FakeReply:
+            if args[3] == "CreateSession2":
+                raise FakeGLibError(
+                    "Timeout was reached", domain="g-io-error-quark", code=24
+                )
+            return super().call_sync(*args, **kwargs)
+
+    connection = CreateSession2TimesOut()
+    with install_fake_gi(connection):
+        with pytest.raises(portal.PortalTimeoutError):
+            portal.InputCaptureSession.negotiate(connection=connection, timeout=0.5)
+    assert "Close" not in [method for method, _args in connection.calls]
+    assert [
+        (interface, method) for interface, method, _path in connection.unanswered
+    ] == [(portal._SESSION_INTERFACE, "Close")]
+    _interface, _method, path = connection.unanswered[0]
+    # The token-derived session path: the only address there is when the
+    # reply never came, under the fake's ":1.99" unique name.
+    assert path.startswith("/org/freedesktop/portal/desktop/session/1_99/")
+    assert connection.unanswered_flags == [2]  # Gio.DBusCallFlags.NO_AUTO_START
+
+
+def test_a_malformed_payload_does_not_displace_an_unread_activation() -> None:
+    # Garbage with no handle to match is malformed for every session at
+    # once; arriving after a deliverable Activated nobody has waited for
+    # yet, it must not overwrite it -- the real capture could never be
+    # retrieved, with a PortalProtocolError in its place.
+    connection = FakeInputCaptureConnection()
+    with install_fake_gi(connection):
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        _emit_capture(connection, "Activated", 7)
+        key = (portal._INPUT_CAPTURE, "Activated", portal._OBJECT_PATH)
+        connection._subscriptions[key](
+            None, None, portal._OBJECT_PATH, None, "Activated", FakeReply((123, {}))
+        )
+        assert session.wait_for_activation(timeout=1.0).activation_id == 7
+        session.close()

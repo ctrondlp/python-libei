@@ -84,11 +84,11 @@ import each from the module that raises it.
 | `libei.eis` | `Error` | The same, on the server side. A separate class, not a subclass of the above |
 | `libei.oeffis` | `DisconnectedError` | The portal session ended under the caller — an error, or the request being denied. `.message` holds libei's own wording, and is `None` where it had none |
 | `libei.oeffis` | `SessionClosedError` | The portal closed the session deliberately. A `DisconnectedError` subclass, with the message fixed at `Session closed` |
-| `libei.portal` | `PortalVersionError` | The RemoteDesktop portal is too old to offer `ConnectToEIS` |
+| `libei.portal` | `PortalVersionError` | A portal is too old for what was asked of it. Two cases today: the RemoteDesktop portal below v2 has no `ConnectToEIS`, so `RemoteDesktopSession.negotiate()` refuses it outright; and the InputCapture portal below v2 still negotiates (through its v1 `CreateSession`) but has no `Start`, so `InputCaptureSession.negotiate()` raises this for `persist_mode`/`restore_token` against one rather than silently dropping them |
 | `libei.portal` | `PortalTimeoutError` | A step was accepted and never answered. Carries `.step` and `.timeout` |
-| `libei.portal` | `PortalDeniedError` | `CreateSession`, `SelectDevices` or `Start` came back non-zero — an explicit decline, or any other code the spec does not distinguish from one. Carries `.step` and `.message` |
-| `libei.portal` | `PortalSessionClosedError` | The session was ended from the compositor's side while a wait was outstanding — a restart, the portal dying, capture revoked from a settings panel. Carries `.step` |
-| `libei.portal` | `PortalProtocolError` | What the portal sent back does not match the spec. Either a signal's payload — the `(session_handle, options)` shape, or a value inside it (`activation_id`, `cursor_position`, `barrier_id`) — or `ConnectToEIS`'s fd reply: no fd list attached to it at all, an fd index outside the list it did attach, or the dup of that fd failing because the process is out of descriptors. Carries `.step`, `.payload` (the fd index, for the fd-reply cases), and `.detail` (`None` for a signal-shape fault, a phrase naming the field or the fd fault otherwise) |
+| `libei.portal` | `PortalDeniedError` | A portal request came back non-zero — an explicit decline, or any other code the spec does not distinguish from one. Any Request-shaped step of either portal can raise it, the consent-dialog steps and the quiet post-negotiation calls (`GetZones`, `SetPointerBarriers`) alike; `.step` names which. Carries `.step` and `.message` |
+| `libei.portal` | `PortalSessionClosedError` | The session has ended — from the compositor's side (a restart, the portal dying, capture revoked from a settings panel), or through your own `close()`. Raised by the wait it interrupts, or by the next one if none was outstanding. Carries `.step` |
+| `libei.portal` | `PortalProtocolError` | What the portal sent back does not match the spec. Either a signal's payload — the `(session_handle, options)` shape, or a value inside it (`activation_id`, `cursor_position`, `barrier_id`) — or a method's reply, in its shape or in a value such as `restore_token` — or `ConnectToEIS`'s fd reply: no fd list attached to it at all, an fd index outside the list it did attach, or the dup of that fd failing because the process is out of descriptors. Carries `.step`, `.payload` (the fd index, for the fd-reply cases), and `.detail` (`None` for a signal-shape fault, a phrase naming the field or the fd fault otherwise) |
 | `libei.portal` | `PortalError` | Raised in its own right as well as being the family's base: PyGObject not installed, the session bus unreachable, a D-Bus call failing outright, or the EIS fd asked for after `close()` |
 | `libei.ei`, `libei.eis`, `libei.oeffis` | `LibraryNotFoundError` | The native library is missing or too old to export the function being called. A `RuntimeError`, and raised at the first *call* — see below |
 
@@ -98,8 +98,11 @@ a single base:
 - **`except PortalError`** covers `PortalVersionError`, `PortalTimeoutError`,
   `PortalDeniedError`, `PortalSessionClosedError` and `PortalProtocolError`.
   `PortalTimeoutError` is the one to think about before treating it as a
-  failure: the call is still outstanding, and by far the most common cause is a
-  consent dialog a user has not answered yet.
+  failure: by far the most common cause is a consent dialog a user has not
+  answered yet. The unanswered request is withdrawn, dialog included, so an
+  answer given later goes nowhere: allow more time with `timeout=`, or
+  negotiate again to ask again. A `wait_for_activation()` that times out ends
+  only that wait — the session is still good, and you can wait again.
 - **`except DisconnectedError`** covers `SessionClosedError` too. That one is
   not an error in libei's view — the session ended normally — which is why it
   has its own class rather than reusing its base.
@@ -153,6 +156,10 @@ backend, rather than a program that just wants a context — call
 `ei.unusable_reason()`, which returns that same sentence or `None`;
 `ei.installed_version()` gives the version it read. Both are described in
 [install.md](install.md#3-checking-what-you-have).
+
+The version comes from the library's file name, so where that cannot be read
+(`installed_version()` is `None`) nothing is refused, and an affected libei
+can still crash. Ask your package manager for the version in that case.
 
 The measurement and the upstream reasoning are in
 [developers/verification.md](developers/verification.md#libei-13901-and-140-crash-on-a-teardown-before-the-handshake).
