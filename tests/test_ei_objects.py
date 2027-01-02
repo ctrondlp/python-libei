@@ -53,6 +53,10 @@ def _isolated_instance_caches(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.setattr(cls, "_ref_func", staticmethod(lambda p: None))
         if cls._unref_func is not None:
             monkeypatch.setattr(cls, "_unref_func", staticmethod(lambda p: None))
+        if cls._keep_func is not None:
+            monkeypatch.setattr(cls, "_keep_func", staticmethod(lambda p: None))
+        if cls._parent_getter is not None:
+            monkeypatch.setattr(cls, "_parent_getter", staticmethod(lambda p: 0x1))
 
 
 def test_event_type_enum_matches_protocol_values() -> None:

@@ -51,7 +51,7 @@ one would hang to its timeout instead of skipping.
 
 ## Testing against an old libei
 
-CI runs the suite on Python 3.10–3.13 against Ubuntu's libei, which is 1.2.1 —
+CI runs the suite on Python 3.10–3.15 against Ubuntu's libei, which is 1.2.1 —
 deliberately older than the 1.6.0 used for development, so the 1.0.0 core
 floor and the version gates both get exercised on a real build rather than
 only on paper. A weekly `libei-floor` job goes further, building 1.0.0, 1.1.0,

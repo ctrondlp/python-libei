@@ -208,8 +208,9 @@ caller never sees. Branch on `event_type` first. Note `TOUCH_UP` has its own
 
 You kept an event past its loop iteration. Each one is released as soon as the
 loop moves on. Objects pulled *off* an event (`event.device`, `event.seat`)
-are safe to keep — copy out `event.pointer_event` and friends rather than the
-event itself.
+are safe to keep, and they keep their connection open until you drop them or
+call `release()` on the context. Copy out `event.pointer_event` and friends
+rather than the event itself.
 
 ## The typed characters are wrong
 

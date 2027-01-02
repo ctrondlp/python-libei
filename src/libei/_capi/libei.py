@@ -38,6 +38,7 @@ log_set_priority = lib.function("ei_log_set_priority", (c_void_p, c_int), None)
 
 new_sender = lib.function("ei_new_sender", (c_void_p,), c_void_p)
 new_receiver = lib.function("ei_new_receiver", (c_void_p,), c_void_p)
+ref = lib.function("ei_ref", (c_void_p,), c_void_p)
 unref = lib.function("ei_unref", (c_void_p,), c_void_p)
 configure_name = lib.function("ei_configure_name", (c_void_p, c_char_p), None)
 setup_backend_fd = lib.function("ei_setup_backend_fd", (c_void_p, c_int), c_int)

@@ -37,6 +37,7 @@ log_set_handler = lib.function("eis_log_set_handler", (c_void_p, c_void_p), None
 log_set_priority = lib.function("eis_log_set_priority", (c_void_p, c_int), None)
 
 new = lib.function("eis_new", (c_void_p,), c_void_p)
+ref = lib.function("eis_ref", (c_void_p,), c_void_p)
 unref = lib.function("eis_unref", (c_void_p,), c_void_p)
 setup_backend_socket = lib.function(
     "eis_setup_backend_socket", (c_void_p, c_char_p), c_int

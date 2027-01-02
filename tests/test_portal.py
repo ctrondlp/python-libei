@@ -151,6 +151,11 @@ class FakeMainLoop:
     def __init__(self) -> None:
         self._quit = False
 
+    @classmethod
+    def new(cls, _context: Any, _is_running: bool) -> FakeMainLoop:
+        """The constructor that names a context."""
+        return cls()
+
     def run(self) -> None:
         if self._quit:
             return
@@ -348,6 +353,9 @@ def install_fake_gi(connection: Any = None) -> Any:
     GLib.Variant = FakeVariant  # type: ignore[attr-defined]
     GLib.MainLoop = FakeMainLoop  # type: ignore[attr-defined]
     GLib.Error = FakeGLibError  # type: ignore[attr-defined]
+    GLib.MainContext = types.SimpleNamespace(  # type: ignore[attr-defined]
+        get_thread_default=lambda: None
+    )
     GLib.VariantType = types.SimpleNamespace(  # type: ignore[attr-defined]
         new=lambda sig: sig
     )
@@ -658,7 +666,9 @@ def test_dbus_failure_is_wrapped_in_portal_error() -> None:
 
     connection = ExplodingConnection()
     with install_fake_gi(connection):
-        with pytest.raises(portal.PortalError, match="D-Bus"):
+        with pytest.raises(
+            portal.PortalError, match=r"ServiceUnknown.*xdg-desktop-portal"
+        ):
             portal.RemoteDesktopSession.negotiate(connection=connection)
 
 
@@ -1142,7 +1152,10 @@ def test_a_timed_out_request_closes_the_portal_session() -> None:
         with pytest.raises(portal.PortalTimeoutError) as excinfo:
             portal.RemoteDesktopSession.negotiate(connection=connection, timeout=0.01)
     assert excinfo.value.step == "Start"
-    assert _closed_sessions(connection) == ["/session/1"]
+    # Sent, not waited for: this portal has just failed to answer, and a
+    # blocking Close would add GDBus's 25 seconds to the caller's timeout.
+    assert _closed_sessions(connection) == []
+    assert (portal._SESSION_INTERFACE, "Close", "/session/1") in connection.unanswered
 
 
 def _closed_requests(connection: FakeConnection) -> list[str]:
@@ -1184,7 +1197,7 @@ def test_an_unanswered_request_is_cancelled(
     # NO_AUTO_START: the Close goes to the portal's well-known name, and a
     # plain call would respawn a portal that had died rather than merely
     # failing to deliver.
-    assert connection.unanswered_flags == [2]
+    assert set(connection.unanswered_flags) == {2}
 
 
 def test_a_request_whose_call_times_out_is_cancelled_too() -> None:
@@ -1544,3 +1557,68 @@ def test_a_dbus_reply_timeout_raises_portal_timeout_error() -> None:
         with pytest.raises(portal.PortalTimeoutError) as excinfo:
             portal.RemoteDesktopSession.negotiate(connection=connection, timeout=30.0)
     assert excinfo.value.step == "Get"
+
+
+# PyGObject itself warns on a Python that has deprecated event loop policies.
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_a_wait_runs_in_the_context_its_signals_arrive_in() -> None:
+    # Against the real GLib: D-Bus signals go to the thread-default context,
+    # and GLib.MainLoop() and GLib.timeout_add() only know the global one.
+    GLib = pytest.importorskip("gi.repository.GLib")
+    context = GLib.MainContext.new()
+    fired: list[str] = []
+    context.push_thread_default()
+    try:
+        loop = portal._main_loop(GLib, GLib.MainContext.get_thread_default())
+        assert loop.get_context() == context
+
+        def expire() -> bool:
+            fired.append("expired")
+            loop.quit()
+            return False
+
+        def never() -> bool:
+            fired.append("cancelled one")
+            return False
+
+        cancel = portal._call_after(GLib, context, 0, never)
+        cancel()
+        portal._call_after(GLib, context, 10, expire)
+        loop.run()
+    finally:
+        context.pop_thread_default()
+    assert fired == ["expired"]
+
+
+@pytest.mark.parametrize(
+    ("results", "granted"),
+    [
+        ({"devices": 1}, portal.DeviceType.KEYBOARD),
+        ({"devices": 0}, portal.DeviceType(0)),
+        ({}, None),
+        ({"devices": 1.5}, None),
+    ],
+)
+def test_the_session_says_which_devices_were_granted(
+    results: dict[str, Any], granted: portal.DeviceType | None
+) -> None:
+    connection = FakeConnection()
+    connection.responses["Start"] = (0, results)
+    with install_fake_gi(connection):
+        session = portal.RemoteDesktopSession.negotiate(connection=connection)
+    assert session.devices == granted
+
+
+def test_a_token_issued_before_connect_to_eis_failed_is_not_lost() -> None:
+    class NoFdListConnection(_FixedFdReplyConnection):
+        out_fd_list = None
+
+    connection = NoFdListConnection()
+    connection.responses["Start"] = (0, {"devices": 3, "restore_token": "new"})
+    with install_fake_gi(connection):
+        with pytest.raises(portal.PortalError) as excinfo:
+            portal.RemoteDesktopSession.negotiate(
+                connection=connection, persist_mode=portal.PersistMode.UNTIL_REVOKED
+            )
+    assert excinfo.value.restore_token == "new"
+    assert portal.PortalError().restore_token is None

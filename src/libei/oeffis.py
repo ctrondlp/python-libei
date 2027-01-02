@@ -23,11 +23,9 @@ Two limitations worth knowing before building on this:
   ``SelectDevices`` takes a ``persist_mode`` and ``Start`` returns a
   ``restore_token`` to replay next time -- but liboeffis exposes neither:
   ``oeffis_create_session()`` takes a device-type bitmask and nothing else.
-  A caller that must not re-prompt has to drive
-  ``org.freedesktop.portal.RemoteDesktop`` over D-Bus itself and pass the
-  resulting fd to :meth:`libei.ei.Sender.create_for_fd`, which does not
-  care how the fd was obtained. See the README section "Avoiding the
-  consent dialog on every run".
+  :mod:`libei.portal` drives the same portal over D-Bus and does expose
+  both. See "Avoiding the consent dialog on every run" in
+  ``docs/recipes.md``.
 * **Least verified path here.** In live testing this has been the least
   reliable part of the underlying libraries (see the project README) --
   treat failures as possibly environment-specific rather than necessarily
@@ -39,6 +37,7 @@ from __future__ import annotations
 import enum
 import logging
 import os
+from typing import Any
 
 from . import _capi
 from ._capi.loader import LibraryNotFoundError
@@ -109,7 +108,7 @@ class Oeffis:
         pointer = _capi.liboeffis.new(None)
         if not pointer:
             raise DisconnectedError("oeffis_new() returned NULL")
-        self._pointer = pointer
+        self._pointer: int | None = pointer
         self._eis_fd: int | None = None
         # Set the first (and only the first) time the `eis_fd` property is
         # read -- reading it hands the fd to the caller (typically to pass
@@ -122,12 +121,16 @@ class Oeffis:
         self._eis_fd_claimed = False
         self._state = _EventType.NONE
 
-    def __del__(self) -> None:
-        """Release the session, closing the EIS fd if nobody claimed it.
+    def close(self) -> None:
+        """End the portal session now, rather than when this is collected.
 
-        Safe on a half-built object: __init__ can raise before every
-        attribute exists, and this still runs.
+        Closes the EIS fd too if nobody read :attr:`eis_fd`. Safe to call
+        twice. Using the session afterwards raises
+        :class:`SessionClosedError`.
         """
+        # Safe on a half-built object too: __init__ can raise before every
+        # attribute exists, and __del__ still runs.
+        #
         # getattr() with defaults rather than plain attribute access:
         # __init__ raises DisconnectedError when oeffis_new() returns NULL,
         # and Python still calls __del__ on the half-built object, where
@@ -140,15 +143,34 @@ class Oeffis:
         # Not closing an fd we own leaks one; closing one the caller already
         # handed to ei_setup_backend_fd() would break a live connection, or
         # close an unrelated fd that has since reused the number.
-        if eis_fd is not None and not getattr(self, "_eis_fd_claimed", True):
-            os.close(eis_fd)
+        self._eis_fd = None
         pointer = getattr(self, "_pointer", None)
-        if pointer:
-            _capi.liboeffis.unref(pointer)
+        self._pointer = None
+        self._state = _EventType.CLOSED
+        try:
+            if eis_fd is not None and not getattr(self, "_eis_fd_claimed", True):
+                os.close(eis_fd)
+        finally:
+            if pointer:
+                _capi.liboeffis.unref(pointer)
+
+    def __enter__(self) -> Oeffis:
+        """Return the session; leaving the ``with`` block closes it."""
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        """Close on the way out, exception or not."""
+        self.close()
+
+    def __del__(self) -> None:
+        """Close on collection, for a session nobody closed."""
+        self.close()
 
     @property
     def fd(self) -> int:
         """Poll this fd; call :meth:`dispatch` whenever it's readable."""
+        if self._pointer is None:
+            raise SessionClosedError()
         return _capi.liboeffis.get_fd(self._pointer)
 
     @property
@@ -158,6 +180,8 @@ class Oeffis:
         Raises :class:`DisconnectedError` if accessed before
         :meth:`dispatch` has returned ``True``.
         """
+        if self._pointer is None:
+            raise SessionClosedError()
         if self._state != _EventType.CONNECTED_TO_EIS:
             raise DisconnectedError(self.error_message)
         assert self._eis_fd is not None
@@ -218,6 +242,8 @@ class Oeffis:
         normally reports nothing, but ``None`` only ever means "no message
         available", not "no error occurred".
         """
+        if self._pointer is None:
+            return None
         message = _capi.liboeffis.get_error_message(self._pointer)
         return message.decode("utf-8") if message else None
 
