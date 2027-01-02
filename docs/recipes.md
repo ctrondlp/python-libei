@@ -40,6 +40,7 @@ with portal.RemoteDesktopSession.negotiate(
     restore_token=saved_token,  # None on the first run
 ) as session:
     save_somewhere(session.restore_token)  # a fresh token every time -- save it
+    assert session.devices is None or portal.DeviceType.POINTER in session.devices
     sender = ei.Sender.create_for_fd(session.eis_fd, name="my-app")
     ...  # inject input for as long as the session is needed
 ```
@@ -48,6 +49,11 @@ with portal.RemoteDesktopSession.negotiate(
 free to hand back a different token each time, and a caller that keeps only
 the original would eventually present a stale one. (On GNOME the same token
 comes back on each restore — that is one portal's behavior, not a guarantee.)
+
+**The user can grant less than you asked for.** `session.devices` says what was
+granted, or `None` where the portal does not say. And if the connection fails
+after the user approved, the `PortalError` carries the new token as
+`restore_token`: save that one too.
 
 Passing `restore_token` *without* a `persist_mode` raises `ValueError`: the
 portal answers such a request with no token at all, so storing what came back
@@ -324,6 +330,17 @@ different capabilities, or not at all; anything it does create arrives as a
 through the event queue: seats and devices are removed as though the server
 had done it, and `DISCONNECT` is the last event you get. The context is inert
 afterwards but still needs releasing like any other object. Needs libei 1.4.
+
+**Or end it at once with `sender.close()`**, or a `with` block. It works on every version and
+closes the connection even while you still hold devices or seats from it;
+using one of those afterwards raises `RuntimeError`. Merely dropping the
+`Sender` does not close anything while you hold such an object.
+
+**Keep an `Oeffis` for as long as its `Sender`.** It owns the portal session,
+so releasing it makes the desktop end the connection.
+
+**Keep a `Touch` until the finger should lift.** Dropping the last reference to
+one that is down ends the touch.
 
 ## Running your own EIS server
 

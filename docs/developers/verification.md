@@ -1,6 +1,6 @@
 # What has actually been verified
 
-The package is beta (`0.9.0`) and the API is not frozen — expect renames
+The package is beta (`0.10.0`) and the API is not frozen — expect renames
 before 1.0. This page is what that qualifier covers, concretely: which paths
 have been driven against real libraries, which have only ever been driven
 against fakes, and which libei versions the whole thing has met.
@@ -95,7 +95,7 @@ By hand:
 - Verified against **libei 1.6.0** on Fedora 44 / GNOME 50.4.
 - Verified against a locally built **1.2.1** — 130 passed, 4 skipped as of
   that run, the 1.4 and 1.6 features gating themselves out.
-- CI repeats the 1.2.1 run on Python 3.10–3.13, and the weekly `libei-floor`
+- CI repeats the 1.2.1 run on Python 3.10–3.15, and the weekly `libei-floor`
   job builds 1.0.0, 1.1.0, 1.3.901 and 1.4.0 from source and runs the suite
   against each — the declared floor executed rather than asserted.
 - Re-run 2026-09-30 against **1.6.0** on Fedora 45 (libei 1.6.0-3, under Python
@@ -104,8 +104,8 @@ By hand:
 - **1.0.0, 1.1.0, 1.3.901 and 1.4.0 are run against weekly** by CI's
   `libei-floor` job, which builds each from source and runs the full suite —
   the version-gated tests skipping there is the mechanism firing for real.
-  **1.5 has never been run against** at runtime; what it has had is the
-  header check below.
+  **1.5.0** is not in that job; the full suite was run against it on
+  2027-01-01, on Fedora and Ubuntu desktops, and passes.
 - Run against Debian trixie's **1.3.901** on 2026-12-13 by extracting that
   distribution's own `libei1`/`libeis1`/`liboeffis1` packages and pointing
   `LD_LIBRARY_PATH` at them — the first time any 1.3 had been executed here,

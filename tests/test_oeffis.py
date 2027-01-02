@@ -210,3 +210,41 @@ def test_dispatch_raises_when_get_eis_fd_reports_failure(
     # And the session is left dead, not half-connected claiming success.
     with pytest.raises(oeffis.DisconnectedError):
         _ = session.eis_fd
+
+
+def test_close_ends_the_session_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = make_session(monkeypatch, events=[oeffis._EventType.CONNECTED_TO_EIS])
+    session.dispatch()
+    unrefs: list[int] = []
+    closed: list[int] = []
+    monkeypatch.setattr(_capi.liboeffis, "unref", unrefs.append)
+    monkeypatch.setattr(os, "close", closed.append)
+    with session as entered:
+        assert entered is session
+    session.close()
+    del session
+    gc.collect()
+    assert unrefs == [0x1]
+    assert closed == [99]
+
+
+def test_close_leaves_a_claimed_fd_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = make_session(monkeypatch, events=[oeffis._EventType.CONNECTED_TO_EIS])
+    session.dispatch()
+    assert session.eis_fd == 99
+    closed: list[int] = []
+    monkeypatch.setattr(os, "close", closed.append)
+    session.close()
+    assert closed == []
+
+
+def test_a_closed_session_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = make_session(monkeypatch, events=[])
+    session.close()
+    assert session.error_message is None
+    with pytest.raises(oeffis.SessionClosedError):
+        session.dispatch()
+    with pytest.raises(oeffis.SessionClosedError):
+        _ = session.fd
+    with pytest.raises(oeffis.SessionClosedError):
+        _ = session.eis_fd

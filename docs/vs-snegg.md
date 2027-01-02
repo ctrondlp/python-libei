@@ -69,12 +69,12 @@ mechanism ended up shaped the way they did.
   embedded as a dependency in other tools calls for a higher coverage bar
   than a prototyping aid does.
 
-- **Deliberately partial C-API coverage.** 250 of the 302 functions the
+- **Deliberately partial C-API coverage.** 252 of the 302 functions the
   three libraries export (1.6.0) are bound here -- snegg's own coverage
   hasn't been counted, so this is a statement about this project, not a
   comparison. What is left out is redundant under a Python wrapper:
   `*_get_user_data()`/`*_set_user_data()` (state lives on the wrapper
-  object), the `*_ref()`/`*_unref()` pairs `CObject` owns, the
+  object), the event `*_ref()` functions, the
   logging-context accessors, `*_event_type_to_string()`, the
   NUL-terminated `*_device_text_utf8()` (the `_with_length` form is bound
   instead -- though libei still marshals the text as a C string, so
@@ -138,8 +138,8 @@ project's own first draft rather than anything inherited from snegg.
    value still outside the table, honoring that documented contract
    instead of assuming the table is complete.
 
-2. **Dropping the last Python reference to a `Sender` does not reliably
-   close its fd.** `ei_setup_backend_fd()`'s doc comment says the function
+2. **On 1.5.0, dropping the last Python reference to a `Sender` did not
+   reliably close its fd.** `ei_setup_backend_fd()`'s doc comment says the function
    "takes ownership of the file descriptor, and will close it when tearing
    down." In practice: dropping the last reference (via `CObject`'s
    weakref-finalizer, which calls `ei_unref()`) and checking with
@@ -151,4 +151,5 @@ project's own first draft rather than anything inherited from snegg.
    release -- rather than a bug in this package's bindings.
    `test_integration_socketpair.py` only asserts the connect/negotiate/
    inject path, which is fully verified working; it does not assert
-   disconnect-via-GC.
+   disconnect-via-GC. On 1.6.0 the fd closes at once. Call `release()` on the
+   context to end the connection at a known point.

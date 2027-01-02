@@ -39,13 +39,15 @@ explaining what breaks without it.
 
 ## What is bound, and what is deliberately not
 
-The ctypes layer binds 250 of the 302 functions the three libraries export as
-of 1.6.0 (libei 109/132, libeis 131/158, liboeffis 10/12). What is left out is
+The ctypes layer binds 252 of the 302 functions the three libraries export as
+of 1.6.0 (libei 110/132, libeis 132/158, liboeffis 10/12). What is left out is
 deliberate:
 
 - `*_get_user_data()` / `*_set_user_data()` — the Python wrapper object is
   where you keep state.
-- The `*_ref()` / `*_unref()` pairs — `CObject` handles those for you.
+- The event `*_ref()` functions — an event is released as soon as the loop moves
+  on. `CObject` calls the other `*_ref()` / `*_unref()` pairs for you, and none
+  of them is public.
 - The logging-context accessors and `*_event_type_to_string()`.
 - The NUL-terminated `*_device_text_utf8()` — the `_with_length` form is bound
   instead. The length alone turned out not to make a NUL safe to send — libei

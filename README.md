@@ -23,7 +23,7 @@ makes libei frame the queue for you, but it logs an error-level `Bug:` line
 when it does; see [Things that will bite you](#things-that-will-bite-you).) Fill
 the package, then post it.
 
-New here? [docs/getting-started.md](docs/getting-started.md) is install
+New here? [docs/getting-started.md](https://github.com/ctrondlp/python-libei/blob/main/docs/getting-started.md) is install
 through a first real pointer motion, in five minutes.
 
 ## What it's for
@@ -53,7 +53,7 @@ than a widget-tree back door:
   takes Linux evdev *keycodes*, and what character one produces is the
   compositor's layout to decide. `text_utf8()` does send characters
   directly, but only against libei 1.6 with a TEXT-capable device — see
-  [Keys are positions, not characters](docs/recipes.md#keyboard-positions-not-characters).
+  [Keys are positions, not characters](https://github.com/ctrondlp/python-libei/blob/main/docs/recipes.md#keyboard-positions-not-characters).
 - **Not a screen-reading library.** libei is input only. Pair it with the
   ScreenCast portal and PipeWire if you also need pixels.
 - **Not a way around user consent.** A real session goes through the portal's
@@ -72,7 +72,7 @@ two of them: `oeffis` or `portal` to get permission, then `ei` to inject.
 | **Consume input** from a compositor | `libei.ei` → `Receiver` | Compositor-side or input-capture code; same connection dance |
 | **Get permission**, simply | `libei.oeffis` | One call, pollable fd, no dependencies. The consent dialog appears on **every** run |
 | **Get permission once**, and reuse it across runs | `libei.portal` | Same handshake over D-Bus directly, with `persist_mode` / `restore_token` — the desktop can still revoke or re-prompt. Needs PyGObject |
-| **Capture the user's real input** | `libei.portal` → `InputCaptureSession` | The read direction, through the InputCapture portal: once the compositor decides to, the user's pointer and keyboard are diverted to you over EIS. Exclusive while active, so hold it briefly. Only its negotiation half has been run against a real desktop — see [verification](docs/developers/verification.md) |
+| **Capture the user's real input** | `libei.portal` → `InputCaptureSession` | The read direction, through the InputCapture portal: once the compositor decides to, the user's pointer and keyboard are diverted to you over EIS. Exclusive while active, so hold it briefly. Only its negotiation half has been run against a real desktop — see [verification](https://github.com/ctrondlp/python-libei/blob/main/docs/developers/verification.md) |
 | **Be the server**, for tests or a compositor | `libei.eis` | Drives your client code with no real compositor and no consent dialog |
 
 Each module has `is_available()`. `ei` and `eis` share the shapes around them:
@@ -81,7 +81,7 @@ an `Error` exception, an `EventType` and `DeviceCapability` enum, and `Device`,
 its accessors return. `oeffis` and `portal` are smaller — `DeviceType`, no
 `EventType` or `DeviceCapability`, `Activation` as the one frozen result a
 portal wait hands back, and their own exception classes rather than an `Error`.
-[docs/troubleshooting.md](docs/troubleshooting.md) names every class they raise.
+[docs/troubleshooting.md](https://github.com/ctrondlp/python-libei/blob/main/docs/troubleshooting.md) names every class they raise.
 The package ships `py.typed`, so callers type-check against real
 annotations rather than `Any`.
 
@@ -128,14 +128,14 @@ Beyond sending input, the wrapper also covers ping/pong round trips
 `Seat.request_device()`. On the server side, `libei.eis` mirrors all of it and
 adds `Eis.set_flag()` (with the `Flag` values it takes), `Client.pid`, and
 `Device.configure()` with the `ConfigureRegion` descriptions it accepts.
-Underneath, the ctypes layer binds 250
+Underneath, the ctypes layer binds 252
 of the 302 functions the three libraries export as of 1.6.0; what is left out,
 and why, is in
-[docs/developers/architecture.md](docs/developers/architecture.md#what-is-bound-and-what-is-deliberately-not).
+[docs/developers/architecture.md](https://github.com/ctrondlp/python-libei/blob/main/docs/developers/architecture.md#what-is-bound-and-what-is-deliberately-not).
 
 ## Status
 
-Beta (`0.9.0`), published on [PyPI](https://pypi.org/project/python-libei/)
+Beta (`0.10.0`), published on [PyPI](https://pypi.org/project/python-libei/)
 since `0.1.0`, and **the API is not frozen** — expect renames before 1.0.
 
 The injection path is exercised end to end against the real libraries by the
@@ -157,7 +157,7 @@ against each — the declared floor exercised on a real old build rather than
 asserted, and the two refused releases exercised refusing.
 
 Exactly what was run, when, and against which versions:
-[docs/developers/verification.md](docs/developers/verification.md).
+[docs/developers/verification.md](https://github.com/ctrondlp/python-libei/blob/main/docs/developers/verification.md).
 
 ### What the API raises
 
@@ -196,22 +196,22 @@ with the rest of the API, names may still change before 1.0.
 
 | Instead of this | Why you might |
 | --- | --- |
-| [snegg](https://gitlab.freedesktop.org/whot/snegg) | The reference bindings, by libei's own author — closer to upstream, and first to get new API. Self-described as for "rapid prototyping" with an explicitly unstable API, and `import snegg.ei` fails outright where libei isn't installed. [`docs/vs-snegg.md`](docs/vs-snegg.md) covers the differences in detail. |
+| [snegg](https://gitlab.freedesktop.org/whot/snegg) | The reference bindings, by libei's own author — closer to upstream, and first to get new API. Self-described as for "rapid prototyping" with an explicitly unstable API, and `import snegg.ei` fails outright where libei isn't installed. [`docs/vs-snegg.md`](https://github.com/ctrondlp/python-libei/blob/main/docs/vs-snegg.md) covers the differences in detail. |
 | The RemoteDesktop portal's own D-Bus API directly (`NotifyPointerMotion`, `NotifyKeyboardKeycode`, …), bypassing libei/EI entirely | `libei.portal` already gets you the D-Bus session and its `persist_mode`/`restore_token` handling — reach past libei entirely only if you don't want the EI protocol at all. The catch if you do: `NotifyPointerMotionAbsolute` needs a PipeWire stream id, which only exists after a second, separate ScreenCast consent dialog. libei has no such requirement. |
 | `ydotool` and other `/dev/uinput` tools | Kernel-level, so they work under any compositor and need no portal session — at the cost of a privileged daemon, and of sidestepping the consent model that EI exists to enforce. |
 
 ## Requirements
 
-- Linux or FreeBSD with a Wayland compositor (GNOME, KDE, Sway, …).
+- Linux or FreeBSD with a Wayland compositor that implements libei (GNOME,
+  KDE, …).
   Nothing here is kernel-specific -- it is pure ctypes over the native
   libraries, with no syscall the C library doesn't already abstract. The
   portal paths are the part likeliest to come up short off Linux, since
   they need an xdg-desktop-portal RemoteDesktop backend to talk to.
-- CPython 3.10 or newer (CI covers 3.10–3.13; the suite has also been run on
-  3.15rc2)
+- CPython 3.10 or newer (CI covers 3.10–3.15)
 - The native `libei`, `libeis` and `liboeffis` libraries, which `pip` cannot
   supply. Which package provides them on your distribution — and what to do
-  when the name does not match — is in [docs/install.md](docs/install.md).
+  when the name does not match — is in [docs/install.md](https://github.com/ctrondlp/python-libei/blob/main/docs/install.md).
 - `libei.portal` only: PyGObject, via the `portal` extra, plus whatever
   GObject-introspection libraries your distribution needs for `Gio`, since
   PyPI's PyGObject wheel supplies the Python side only. Not needed for
@@ -224,9 +224,9 @@ with the rest of the API, names may still change before 1.0.
   `Sender`/`Receiver` creation refuses those two outright — and Debian 13
   (trixie) ships 1.3.901 — with the refusal, its reasoning and the override
   environment variable documented in
-  [docs/troubleshooting.md](docs/troubleshooting.md#runtimeerror-saying-this-libei-segfaults-on-a-teardown)
+  [docs/troubleshooting.md](https://github.com/ctrondlp/python-libei/blob/main/docs/troubleshooting.md#runtimeerror-saying-this-libei-segfaults-on-a-teardown)
   and probed without an exception per
-  [docs/install.md §3](docs/install.md#3-checking-what-you-have). The version
+  [docs/install.md §3](https://github.com/ctrondlp/python-libei/blob/main/docs/install.md#3-checking-what-you-have). The version
   comes from the library's file name; where that cannot be read, nothing is
   refused and an affected libei can still crash. The suite has been run
   against 1.2.1 (Ubuntu 24.04, in CI) and 1.6.0 -- the latter on Fedora 44 and
@@ -236,7 +236,8 @@ with the rest of the API, names may still change before 1.0.
   1.2.1, 1.4.0, 1.5.0 and 1.6.0 (`tests/test_abi.py`). 1.0.0, 1.1.0, 1.3.901
   and 1.4.0 additionally get the whole suite run against them from source by
   CI's weekly `libei-floor` job — the refused pair proving they are refused;
-  the header check is the only coverage 1.5.0 has had.
+  1.5.0 is not in that job, and passed the full suite by hand on Fedora and
+  Ubuntu desktops.
 
   Newer libei buys you more, per feature:
 
@@ -285,7 +286,7 @@ pip install .          # or `pip install -e '.[dev]'` to develop
 
 That is the half `pip` can do. The native `libei`/`libeis`/`liboeffis`
 libraries it cannot supply, the `portal` extra, and how to check what actually
-loaded are all in [docs/install.md](docs/install.md) — see
+loaded are all in [docs/install.md](https://github.com/ctrondlp/python-libei/blob/main/docs/install.md) — see
 [Requirements](#requirements) above for the version floors. Importing is safe
 without any of it: those libraries are loaded on first *use*, not at import.
 
@@ -313,7 +314,7 @@ regardless of how you got it.
 **The dialog comes back every run** with `libei.oeffis`, which exposes no way
 to persist an approval. If being prompted once per launch is unacceptable for
 what you're building, use `libei.portal` instead —
-[Avoiding the consent dialog on every run](docs/recipes.md#avoiding-the-consent-dialog-on-every-run).
+[Avoiding the consent dialog on every run](https://github.com/ctrondlp/python-libei/blob/main/docs/recipes.md#avoiding-the-consent-dialog-on-every-run).
 
 ```python
 import select
@@ -363,7 +364,7 @@ libei calls sending events before it resumes "a client bug".
 This loop takes the first device to resume, which is fine here because only
 `POINTER` was bound. Bind more than one capability and a seat may resume
 several devices — see
-[Picking the right device](docs/recipes.md#picking-the-right-device-when-several-resume)
+[Picking the right device](https://github.com/ctrondlp/python-libei/blob/main/docs/recipes.md#picking-the-right-device-when-several-resume)
 before reusing this pattern.
 
 ## Sending input
@@ -409,7 +410,7 @@ is what produces two devices where order cannot be trusted. Touch has its own
 short-lived object rather than going through the device.
 
 All four, with working code:
-[docs/recipes.md](docs/recipes.md#pointer-buttons-and-scrolling).
+[docs/recipes.md](https://github.com/ctrondlp/python-libei/blob/main/docs/recipes.md#pointer-buttons-and-scrolling).
 
 ## Things that will bite you
 
@@ -449,24 +450,24 @@ All four, with working code:
 
 Nearly all of these fail without raising — some only log an error-level `Bug:`
 line, some not even that — which is why
-[docs/troubleshooting.md](docs/troubleshooting.md) is a checklist rather than
+[docs/troubleshooting.md](https://github.com/ctrondlp/python-libei/blob/main/docs/troubleshooting.md) is a checklist rather than
 a list of error messages. Start there when nothing happens.
 
 ## Documentation
 
-- [docs/getting-started.md](docs/getting-started.md) — install through a first
+- [docs/getting-started.md](https://github.com/ctrondlp/python-libei/blob/main/docs/getting-started.md) — install through a first
   pointer motion, in five minutes
-- [docs/recipes.md](docs/recipes.md) — keyboards, touch, absolute positioning,
+- [docs/recipes.md](https://github.com/ctrondlp/python-libei/blob/main/docs/recipes.md) — keyboards, touch, absolute positioning,
   consent persistence, receiver mode, running your own EIS server, logging
-- [docs/troubleshooting.md](docs/troubleshooting.md) — the "when nothing
+- [docs/troubleshooting.md](https://github.com/ctrondlp/python-libei/blob/main/docs/troubleshooting.md) — the "when nothing
   happens" checklist
-- [docs/vs-snegg.md](docs/vs-snegg.md) — how this differs from the reference
+- [docs/vs-snegg.md](https://github.com/ctrondlp/python-libei/blob/main/docs/vs-snegg.md) — how this differs from the reference
   bindings, and two signature issues found by cross-checking the C source
-- [docs/developers/architecture.md](docs/developers/architecture.md) and
-  [docs/developers/verification.md](docs/developers/verification.md) — the
+- [docs/developers/architecture.md](https://github.com/ctrondlp/python-libei/blob/main/docs/developers/architecture.md) and
+  [docs/developers/verification.md](https://github.com/ctrondlp/python-libei/blob/main/docs/developers/verification.md) — the
   four-layer architecture, and what has actually been verified against which
   libei versions
-- [CONTRIBUTING.md](CONTRIBUTING.md) — setup, checks, testing against an old
+- [CONTRIBUTING.md](https://github.com/ctrondlp/python-libei/blob/main/CONTRIBUTING.md) — setup, checks, testing against an old
   libei, releasing
 
 ## License

@@ -5,6 +5,56 @@ All notable changes to python-libei are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.10.0] - 2027-01-01
+
+### Added
+
+- **`close()` and `with` on `ei.Sender`, `ei.Receiver`, `eis.Eis` and
+  `oeffis.Oeffis`.** The portal sessions already had both. On a context,
+  `close()` is `release()`.
+
+- **`RemoteDesktopSession.devices`**, the device types the user granted. They
+  may be fewer than were asked for, and nothing said so before. `None` where
+  the portal does not say.
+
+- **`PortalError.restore_token`.** When the user approved and only
+  `ConnectToEIS` then failed, the token the portal had just issued was lost,
+  so the next run asked for consent again. The error now carries it.
+
+### Fixed
+
+- **Objects you keep stay usable, and releasing a context ends it.** The docs
+  say objects taken from an event are safe to keep, but libei's objects only
+  point back at their parents. Once the last Python reference to an `Eis`,
+  `Sender` or device went, using something obtained from it read freed memory:
+  a segfault on the server side, silent misbehavior on the client side. Each
+  wrapper now keeps every parent up to the context alive. So a device you keep
+  also holds its connection open: drop it, or call `release()` on the context,
+  which closes the connection whatever else you still hold. Using an object
+  after its context was released raises `RuntimeError`.
+
+- **The portal works under a pushed GLib context.** With a thread-default
+  `GLib.MainContext` pushed, `libei.portal` waited in the global context for
+  replies delivered to the pushed one, so every negotiation timed out.
+
+- **A portal timeout is reported when it expires.** The cleanup after one made
+  a blocking call to the portal that had just failed to answer, which could add
+  another 25 seconds.
+
+- **A missing portal says so.** Negotiating on a desktop without the
+  RemoteDesktop or InputCapture portal now names what is needed, rather than
+  only repeating the D-Bus error.
+
+- **Out-of-range integers raise `ValueError`.** Keycodes, buttons, keysyms,
+  discrete scroll steps, sequences, timestamps and modifier masks wrapped
+  silently to another value, and a keycode above the protocol's limit made the
+  server disconnect.
+
+- **A failed `set_fd()` no longer leaks the descriptor.** libei closes it
+  only once setup has succeeded. The documentation, and the 0.8.3 entry
+  below, said it was closed either way, so nothing closed it. It is now
+  closed on failure, as documented.
+
 ## [0.9.0] - 2026-12-31
 
 ### Changed

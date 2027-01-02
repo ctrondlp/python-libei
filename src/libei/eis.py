@@ -44,12 +44,12 @@ import os
 from collections.abc import Iterator, Sequence
 from ctypes import c_void_p
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from . import _capi
 from ._capi.libei import log_handler_t
 from ._capi.loader import LibraryNotFoundError
-from ._cobject import CObject
+from ._cobject import INT32, KEY, UINT32, UINT64, CObject, in_range
 from .ei import _encoded_text, _individual_capabilities, _next_emulating_sequence
 
 logger = logging.getLogger("libei.eis")
@@ -308,6 +308,7 @@ class Region(CObject):
 
     _ref_func = staticmethod(_capi.libeis.region_ref)
     _unref_func = staticmethod(_capi.libeis.region_unref)
+    _parent_type = staticmethod(lambda: Device)
 
     @property
     def position(self) -> tuple[int, int]:
@@ -363,6 +364,7 @@ class Keymap(CObject):
 
     _ref_func = staticmethod(_capi.libeis.keymap_ref)
     _unref_func = staticmethod(_capi.libeis.keymap_unref)
+    _parent_type = staticmethod(lambda: Device)
 
     @property
     def keymap_type(self) -> KeymapType:
@@ -408,6 +410,8 @@ class Touch(CObject):
     Created per touch rather than per device, so several can be in flight
     at once. Like the :class:`Device` methods, these only queue --
     :meth:`Device.frame` commits them.
+
+    Keep the object until the touch is over: dropping it lifts the finger.
     """
 
     # No _ref_func: eis_device_touch_new() is the only function that ever
@@ -416,11 +420,12 @@ class Touch(CObject):
     # reference -- there's no borrowed-pointer getter elsewhere that would
     # need wrap()'s extra ref. See Device.touch_new(), which uses adopt().
     _unref_func = staticmethod(_capi.libeis.touch_unref)
+    _parent_type = staticmethod(lambda: Device)
 
     @property
     def device(self) -> Device:
         """The device this touch belongs to."""
-        device = Device.wrap(_capi.libeis.touch_get_device(self))
+        device = Device.wrap(_capi.libeis.touch_get_device(self), owner=self)
         # wrap() is typed `T | None` because the C API's getters may
         # return NULL in general; this one is documented never to. The
         # assert is here to narrow the type for mypy, not to enforce an
@@ -470,6 +475,8 @@ class Device(CObject):
 
     _ref_func = staticmethod(_capi.libeis.device_ref)
     _unref_func = staticmethod(_capi.libeis.device_unref)
+    _parent_type = staticmethod(lambda: Seat)
+    _parent_getter = staticmethod(_capi.libeis.device_get_seat)
 
     def __repr__(self) -> str:
         """Name, device type and capabilities -- what tells two devices apart."""
@@ -506,7 +513,7 @@ class Device(CObject):
             # release it explicitly once added -- the raw pointer used to
             # be discarded here with nothing ever unref'ing it, leaking
             # one region every call.
-            region_obj = Region.adopt(pointer)
+            region_obj = Region.adopt(pointer, owner=self)
             assert region_obj is not None
             _capi.libeis.region_set_size(region_obj, *region.size)
             _capi.libeis.region_set_offset(region_obj, *region.offset)
@@ -522,7 +529,7 @@ class Device(CObject):
         pointer = _capi.libeis.device_new_keymap(self, keymap_type, fd.fileno(), size)
         if not pointer:
             raise Error("eis_device_new_keymap() returned NULL")
-        keymap = Keymap.adopt(pointer)
+        keymap = Keymap.adopt(pointer, owner=self)
         assert keymap is not None
         return keymap
 
@@ -567,7 +574,7 @@ class Device(CObject):
             pointer = _capi.libeis.device_get_region(self, index)
             if not pointer:
                 break
-            region = Region.wrap(pointer)
+            region = Region.wrap(pointer, owner=self)
             assert region is not None
             regions.append(region)
             index += 1
@@ -576,14 +583,14 @@ class Device(CObject):
     @property
     def seat(self) -> Seat:
         """The seat this device belongs to."""
-        seat = Seat.wrap(_capi.libeis.device_get_seat(self))
+        seat = Seat.wrap(_capi.libeis.device_get_seat(self), owner=self)
         assert seat is not None
         return seat
 
     @property
     def keymap(self) -> Keymap | None:
         """The device's keymap, or None if it has no keyboard capability."""
-        return Keymap.wrap(_capi.libeis.device_keyboard_get_keymap(self))
+        return Keymap.wrap(_capi.libeis.device_keyboard_get_keymap(self), owner=self)
 
     def add(self) -> Device:
         """Publish this object to the client."""
@@ -614,7 +621,11 @@ class Device(CObject):
         for every affected keyboard device.
         """
         _capi.libeis.device_keyboard_send_xkb_modifiers(
-            self, depressed, latched, locked, group
+            self,
+            in_range("depressed", depressed, UINT32),
+            in_range("latched", latched, UINT32),
+            in_range("locked", locked, UINT32),
+            in_range("group", group, UINT32),
         )
         return self
 
@@ -627,7 +638,9 @@ class Device(CObject):
         """
         if sequence is None:
             sequence = _next_emulating_sequence()
-        _capi.libeis.device_start_emulating(self, sequence)
+        _capi.libeis.device_start_emulating(
+            self, in_range("sequence", sequence, UINT32)
+        )
         return self
 
     def stop_emulating(self) -> Device:
@@ -642,7 +655,7 @@ class Device(CObject):
         """
         if timestamp is None:
             timestamp = _capi.libeis.now(_capi.libeis.device_get_context(self))
-        _capi.libeis.device_frame(self, timestamp)
+        _capi.libeis.device_frame(self, in_range("timestamp", timestamp, UINT64))
         return self
 
     def pointer_motion(self, dx: float, dy: float) -> Device:
@@ -657,12 +670,14 @@ class Device(CObject):
 
     def button(self, button: int, is_press: bool) -> Device:
         """Send a button press or release, by Linux ``BTN_*`` code."""
-        _capi.libeis.device_button_button(self, button, is_press)
+        _capi.libeis.device_button_button(
+            self, in_range("button", button, UINT32), is_press
+        )
         return self
 
     def keyboard_key(self, key: int, is_press: bool) -> Device:
         """Send a key press or release, by Linux ``KEY_*`` keycode."""
-        _capi.libeis.device_keyboard_key(self, key, is_press)
+        _capi.libeis.device_keyboard_key(self, in_range("key", key, KEY), is_press)
         return self
 
     def scroll_delta(self, dx: float, dy: float) -> Device:
@@ -672,7 +687,9 @@ class Device(CObject):
 
     def scroll_discrete(self, dx: int, dy: int) -> Device:
         """Send a discrete (detent) scroll; one detent is 120."""
-        _capi.libeis.device_scroll_discrete(self, dx, dy)
+        _capi.libeis.device_scroll_discrete(
+            self, in_range("dx", dx, INT32), in_range("dy", dy, INT32)
+        )
         return self
 
     def scroll_stop(self, stop_x: bool, stop_y: bool) -> Device:
@@ -690,7 +707,7 @@ class Device(CObject):
 
         Requires libei 1.1.
         """
-        return Region.wrap(_capi.libeis.device_get_region_at(self, x, y))
+        return Region.wrap(_capi.libeis.device_get_region_at(self, x, y), owner=self)
 
     def text_utf8(self, text: str) -> Device:
         """Send text to the client, for a device with the TEXT capability.
@@ -708,7 +725,9 @@ class Device(CObject):
 
         Requires libei 1.6 on both sides.
         """
-        _capi.libeis.device_text_keysym(self, keysym, is_press)
+        _capi.libeis.device_text_keysym(
+            self, in_range("keysym", keysym, UINT32), is_press
+        )
         return self
 
     def touch_new(self) -> Touch:
@@ -716,7 +735,7 @@ class Device(CObject):
         pointer = _capi.libeis.device_touch_new(self)
         if not pointer:
             raise Error("eis_device_touch_new() returned NULL")
-        touch = Touch.adopt(pointer)
+        touch = Touch.adopt(pointer, owner=self)
         assert touch is not None
         return touch
 
@@ -732,6 +751,8 @@ class Seat(CObject):
 
     _ref_func = staticmethod(_capi.libeis.seat_ref)
     _unref_func = staticmethod(_capi.libeis.seat_unref)
+    _parent_type = staticmethod(lambda: Client)
+    _parent_getter = staticmethod(_capi.libeis.seat_get_client)
 
     def __repr__(self) -> str:
         """The seat's name and capabilities."""
@@ -746,7 +767,7 @@ class Seat(CObject):
     @property
     def client(self) -> Client:
         """The client this object belongs to."""
-        client = Client.wrap(_capi.libeis.seat_get_client(self))
+        client = Client.wrap(_capi.libeis.seat_get_client(self), owner=self)
         assert client is not None
         return client
 
@@ -782,7 +803,7 @@ class Seat(CObject):
         pointer = _capi.libeis.seat_new_device(self)
         if not pointer:
             raise Error("eis_seat_new_device() returned NULL")
-        device = Device.adopt(pointer)
+        device = Device.adopt(pointer, owner=self)
         assert device is not None
         return device
 
@@ -850,7 +871,7 @@ class Client(CObject):
         pointer = _capi.libeis.client_new_seat(self, name.encode("utf-8"))
         if not pointer:
             raise Error("eis_client_new_seat() returned NULL")
-        seat = Seat.adopt(pointer)
+        seat = Seat.adopt(pointer, owner=self)
         assert seat is not None
         return seat
 
@@ -862,7 +883,7 @@ class Client(CObject):
         pointer = _capi.libeis.client_new_ping(self)
         if not pointer:
             raise Error("eis_client_new_ping() returned NULL")
-        ping = Ping.adopt(pointer)
+        ping = Ping.adopt(pointer, owner=self)
         assert ping is not None
         return ping
 
@@ -933,14 +954,14 @@ class Event(CObject):
     @property
     def client(self) -> Client:
         """The client this object belongs to."""
-        client = Client.wrap(_capi.libeis.event_get_client(self))
+        client = Client.wrap(_capi.libeis.event_get_client(self), owner=self)
         assert client is not None
         return client
 
     @property
     def device(self) -> Device | None:
         """The device this event concerns, or None if it has none."""
-        return Device.wrap(_capi.libeis.event_get_device(self))
+        return Device.wrap(_capi.libeis.event_get_device(self), owner=self)
 
     @property
     def seat(self) -> Seat | None:
@@ -948,7 +969,7 @@ class Event(CObject):
 
         Connect/disconnect events carry no seat.
         """
-        return Seat.wrap(_capi.libeis.event_get_seat(self))
+        return Seat.wrap(_capi.libeis.event_get_seat(self), owner=self)
 
     def _require(self, getter: str, *valid: EventType) -> None:
         """Raise unless this event is one of ``valid``.
@@ -1130,7 +1151,7 @@ class Event(CObject):
         self._require("pong", EventType.PONG)
         # Borrowed: the event owns this reference, so wrap() (which takes
         # its own ref) rather than adopt().
-        ping = Ping.wrap(_capi.libeis.event_pong_get_ping(self))
+        ping = Ping.wrap(_capi.libeis.event_pong_get_ping(self), owner=self)
         if ping is None:
             raise Error("eis_event_pong_get_ping() returned NULL for a PONG event")
         return ping
@@ -1162,6 +1183,7 @@ class Eis(CObject):
     """An EIS server context, accepting one or more client connections."""
 
     _unref_func = staticmethod(_capi.libeis.unref)
+    _keep_func = staticmethod(_capi.libeis.ref)
     # Only ever created fresh via _new() inside create_for_fd(), never
     # handed out as a sub-object -- so wrap()/adopt() on this class have no
     # legitimate caller. Blocking them stops a garbage pointer from ever
@@ -1170,7 +1192,9 @@ class Eis(CObject):
     # segfault.
     _wrappable = False
 
-    def __init__(self, pointer: int, *, _adopt: bool = False) -> None:
+    def __init__(
+        self, pointer: int, *, _adopt: bool = False, _owner: CObject | None = None
+    ) -> None:
         """Wrap a freshly created ``struct eis *`` and arm its log handler.
 
         _adopt is accepted and forwarded for signature consistency with
@@ -1178,9 +1202,25 @@ class Eis(CObject):
         actually reaches this constructor -- Eis is always built directly
         via cls(cls._new()) in create_for_fd().
         """
-        super().__init__(pointer, _adopt=_adopt)
+        super().__init__(pointer, _adopt=_adopt, _owner=_owner)
         _capi.libeis.log_set_handler(self, _log_handler)
         _capi.libeis.log_set_priority(self, _LogPriority.DEBUG)
+
+    def close(self) -> None:
+        """End the connection now, the same as :meth:`release`.
+
+        Everything obtained from this context is released with it. Safe to
+        call twice.
+        """
+        self.release()
+
+    def __enter__(self) -> Eis:
+        """Return the context; leaving the ``with`` block closes it."""
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        """Close on the way out, exception or not."""
+        self.close()
 
     @property
     def fd(self) -> int:
@@ -1204,7 +1244,7 @@ class Eis(CObject):
             # adopt(), not wrap(): eis_get_event() transfers ownership of
             # the returned reference to the caller, and the unref in
             # release() below is the one that balances it.
-            event = Event.adopt(pointer)
+            event = Event.adopt(pointer, owner=self)
             assert event is not None
             # See ei.Context.events: try/finally so release() still runs
             # if the caller breaks out of the loop (GeneratorExit at the

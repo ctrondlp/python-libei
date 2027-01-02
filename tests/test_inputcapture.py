@@ -25,7 +25,8 @@ import contextlib
 import gc
 import os
 import sys
-from typing import Any
+import types
+from typing import Any, ClassVar
 from unittest import mock
 
 import pytest
@@ -554,6 +555,31 @@ def test_persist_mode_and_restore_token_round_trip() -> None:
     assert options["persist_mode"].value == 2
     assert options["restore_token"].value == "tok-old"
     assert session.restore_token == "tok-next"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        portal.PortalError("refused"),
+        portal.PortalTimeoutError("ConnectToEIS", 1.0),
+    ],
+)
+def test_a_token_issued_before_connect_to_eis_failed_is_not_lost(
+    failure: portal.PortalError, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: Any) -> None:
+        raise failure
+
+    monkeypatch.setattr(portal, "_call_for_fd", fail)
+    connection = FakeInputCaptureConnection(
+        responses={"Start": (0, {"capabilities": 3, "restore_token": "new"})}
+    )
+    with install_fake_gi(connection):
+        with pytest.raises(type(failure)) as excinfo:
+            portal.InputCaptureSession.negotiate(
+                connection=connection, persist_mode=portal.PersistMode.UNTIL_REVOKED
+            )
+    assert excinfo.value.restore_token == "new"
 
 
 def test_restore_token_without_persist_mode_is_refused() -> None:
@@ -1877,3 +1903,38 @@ def test_a_malformed_payload_does_not_displace_an_unread_activation() -> None:
         )
         assert session.wait_for_activation(timeout=1.0).activation_id == 7
         session.close()
+
+
+def test_activations_are_resubscribed_in_the_context_the_waits_use() -> None:
+    # disable() may be called after the caller pushed or popped a context;
+    # a subscription made in the wrong one is never dispatched by a wait.
+    pushed: list[Any] = []
+
+    class Context:
+        def push_thread_default(self) -> None:
+            pushed.append(self)
+
+        def pop_thread_default(self) -> None:
+            pushed.pop()
+
+    class Recording(FakeInputCaptureConnection):
+        contexts: ClassVar[list[Any]] = []
+
+        def signal_subscribe(self, *args: Any) -> Any:
+            if args[2] == "Activated":
+                self.contexts.append(pushed[-1] if pushed else None)
+            return super().signal_subscribe(*args)
+
+    connection = Recording()
+    own = Context()
+    with install_fake_gi(connection):
+        sys.modules["gi.repository.GLib"].MainContext = types.SimpleNamespace(  # type: ignore[attr-defined]
+            get_thread_default=lambda: pushed[-1] if pushed else None
+        )
+        pushed.append(own)
+        session = portal.InputCaptureSession.negotiate(connection=connection)
+        pushed.pop()
+        session.disable()
+        session.close()
+    assert connection.contexts == [own, own]
+    assert pushed == []

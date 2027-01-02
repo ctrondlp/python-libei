@@ -40,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import enum
+import errno
 import itertools
 import logging
 import operator
@@ -47,12 +48,12 @@ import os
 from collections.abc import Iterable, Iterator
 from ctypes import byref, c_double, c_int, c_void_p
 from pathlib import Path
-from typing import IO, TypeVar
+from typing import IO, Any, TypeVar
 
 from . import _capi
 from ._capi.libei import log_handler_t
 from ._capi.loader import LibraryNotFoundError
-from ._cobject import CObject
+from ._cobject import INT32, KEY, UINT32, UINT64, CObject, in_range
 
 logger = logging.getLogger("libei.ei")
 
@@ -555,6 +556,7 @@ class Region(CObject):
 
     _ref_func = staticmethod(_capi.libei.region_ref)
     _unref_func = staticmethod(_capi.libei.region_unref)
+    _parent_type = staticmethod(lambda: Device)
 
     def __repr__(self) -> str:
         """The size and position, as WxH+X+Y."""
@@ -621,6 +623,7 @@ class Keymap(CObject):
 
     _ref_func = staticmethod(_capi.libei.keymap_ref)
     _unref_func = staticmethod(_capi.libei.keymap_unref)
+    _parent_type = staticmethod(lambda: Device)
 
     @property
     def keymap_type(self) -> KeymapType:
@@ -664,7 +667,7 @@ class Keymap(CObject):
     @property
     def device(self) -> Device:
         """The device this keymap belongs to."""
-        device = Device.wrap(_capi.libei.keymap_get_device(self))
+        device = Device.wrap(_capi.libei.keymap_get_device(self), owner=self)
         # wrap() is typed `T | None` because the C API's getters may
         # return NULL in general; this one is documented never to. The
         # assert is here to narrow the type for mypy, not to enforce an
@@ -684,14 +687,17 @@ class Touch(CObject):
     Created per touch rather than per device, so several can be in flight
     at once for a multi-touch gesture. Like the :class:`Device` methods,
     the calls here only queue -- :meth:`Device.frame` commits them.
+
+    Keep the object until the touch is over: dropping it lifts the finger.
     """
 
     _unref_func = staticmethod(_capi.libei.touch_unref)
+    _parent_type = staticmethod(lambda: Device)
 
     @property
     def device(self) -> Device:
         """The device this touch belongs to."""
-        device = Device.wrap(_capi.libei.touch_get_device(self))
+        device = Device.wrap(_capi.libei.touch_get_device(self), owner=self)
         assert device is not None
         return device
 
@@ -736,6 +742,8 @@ class Device(CObject):
 
     _ref_func = staticmethod(_capi.libei.device_ref)
     _unref_func = staticmethod(_capi.libei.device_unref)
+    _parent_type = staticmethod(lambda: Seat)
+    _parent_getter = staticmethod(_capi.libei.device_get_seat)
 
     def __repr__(self) -> str:
         """Name, device type and capabilities -- what tells two devices apart."""
@@ -784,7 +792,7 @@ class Device(CObject):
             pointer = _capi.libei.device_get_region(self, index)
             if not pointer:
                 break
-            region = Region.wrap(pointer)
+            region = Region.wrap(pointer, owner=self)
             assert region is not None
             regions.append(region)
             index += 1
@@ -793,14 +801,14 @@ class Device(CObject):
     @property
     def seat(self) -> Seat:
         """The seat this device belongs to."""
-        seat = Seat.wrap(_capi.libei.device_get_seat(self))
+        seat = Seat.wrap(_capi.libei.device_get_seat(self), owner=self)
         assert seat is not None
         return seat
 
     @property
     def keymap(self) -> Keymap | None:
         """The device's keymap, or None if it has no keyboard capability."""
-        return Keymap.wrap(_capi.libei.device_keyboard_get_keymap(self))
+        return Keymap.wrap(_capi.libei.device_keyboard_get_keymap(self), owner=self)
 
     def close(self) -> None:
         """Ask the server to remove this device."""
@@ -815,7 +823,7 @@ class Device(CObject):
         """
         if sequence is None:
             sequence = _next_emulating_sequence()
-        _capi.libei.device_start_emulating(self, sequence)
+        _capi.libei.device_start_emulating(self, in_range("sequence", sequence, UINT32))
         return self
 
     def stop_emulating(self) -> Device:
@@ -830,7 +838,7 @@ class Device(CObject):
         """
         if timestamp is None:
             timestamp = _capi.libei.now(_capi.libei.device_get_context(self))
-        _capi.libei.device_frame(self, timestamp)
+        _capi.libei.device_frame(self, in_range("timestamp", timestamp, UINT64))
         return self
 
     def pointer_motion(self, dx: float, dy: float) -> Device:
@@ -848,12 +856,14 @@ class Device(CObject):
 
         ``button`` is a Linux ``BTN_*`` code (e.g. ``0x110`` for ``BTN_LEFT``).
         """
-        _capi.libei.device_button_button(self, button, is_press)
+        _capi.libei.device_button_button(
+            self, in_range("button", button, UINT32), is_press
+        )
         return self
 
     def keyboard_key(self, key: int, is_press: bool) -> Device:
         """Queue a key press or release, by Linux ``KEY_*`` keycode."""
-        _capi.libei.device_keyboard_key(self, key, is_press)
+        _capi.libei.device_keyboard_key(self, in_range("key", key, KEY), is_press)
         return self
 
     def scroll_delta(self, dx: float, dy: float) -> Device:
@@ -863,7 +873,9 @@ class Device(CObject):
 
     def scroll_discrete(self, dx: int, dy: int) -> Device:
         """Queue a discrete (detent) scroll; one detent is 120."""
-        _capi.libei.device_scroll_discrete(self, dx, dy)
+        _capi.libei.device_scroll_discrete(
+            self, in_range("dx", dx, INT32), in_range("dy", dy, INT32)
+        )
         return self
 
     def scroll_stop(self, stop_x: bool, stop_y: bool) -> Device:
@@ -881,7 +893,7 @@ class Device(CObject):
 
         Requires libei 1.1.
         """
-        return Region.wrap(_capi.libei.device_get_region_at(self, x, y))
+        return Region.wrap(_capi.libei.device_get_region_at(self, x, y), owner=self)
 
     def text_utf8(self, text: str) -> Device:
         """Send text directly, for a device with the TEXT capability.
@@ -905,7 +917,9 @@ class Device(CObject):
 
         Requires libei 1.6 on both sides.
         """
-        _capi.libei.device_text_keysym(self, keysym, is_press)
+        _capi.libei.device_text_keysym(
+            self, in_range("keysym", keysym, UINT32), is_press
+        )
         return self
 
     def touch_new(self) -> Touch:
@@ -913,7 +927,7 @@ class Device(CObject):
         pointer = _capi.libei.device_touch_new(self)
         if not pointer:
             raise Error("ei_device_touch_new() returned NULL")
-        touch = Touch.adopt(pointer)
+        touch = Touch.adopt(pointer, owner=self)
         assert touch is not None
         return touch
 
@@ -1092,7 +1106,7 @@ class Event(CObject):
     @property
     def device(self) -> Device | None:
         """The device this event concerns, or None if it has none."""
-        return Device.wrap(_capi.libei.event_get_device(self))
+        return Device.wrap(_capi.libei.event_get_device(self), owner=self)
 
     @property
     def seat(self) -> Seat | None:
@@ -1100,7 +1114,7 @@ class Event(CObject):
 
         Connect/disconnect events carry no seat.
         """
-        return Seat.wrap(_capi.libei.event_get_seat(self))
+        return Seat.wrap(_capi.libei.event_get_seat(self), owner=self)
 
     def _require(self, getter: str, *valid: EventType) -> None:
         """Raise unless this event is one of ``valid``.
@@ -1267,7 +1281,7 @@ class Event(CObject):
         self._require("pong", EventType.PONG)
         # Borrowed: the event owns this reference, so wrap() (which takes
         # its own ref) rather than adopt().
-        ping = Ping.wrap(_capi.libei.event_pong_get_ping(self))
+        ping = Ping.wrap(_capi.libei.event_pong_get_ping(self), owner=self)
         if ping is None:
             raise Error("ei_event_pong_get_ping() returned NULL for a PONG event")
         return ping
@@ -1321,6 +1335,7 @@ class Context(CObject):
     """
 
     _unref_func = staticmethod(_capi.libei.unref)
+    _keep_func = staticmethod(_capi.libei.ref)
     # Only ever created fresh via _new() inside create_for_fd()/
     # create_for_socket(), never handed out as a sub-object -- so wrap()/
     # adopt() on this class (and Sender/Receiver below) have no legitimate
@@ -1329,7 +1344,9 @@ class Context(CObject):
     # would otherwise dereference it as a real `struct ei *` and segfault.
     _wrappable = False
 
-    def __init__(self, pointer: int, *, _adopt: bool = False) -> None:
+    def __init__(
+        self, pointer: int, *, _adopt: bool = False, _owner: CObject | None = None
+    ) -> None:
         """Wrap a freshly created ``struct ei *`` and arm its log handler.
 
         _adopt is accepted and forwarded for signature consistency with
@@ -1338,7 +1355,7 @@ class Context(CObject):
         Receiver) are always built directly via cls(cls._new()) in
         create_for_fd()/create_for_socket().
         """
-        super().__init__(pointer, _adopt=_adopt)
+        super().__init__(pointer, _adopt=_adopt, _owner=_owner)
         self._name: str | None = None
         # Whether set_fd()/set_socket() has run -- attempted, not
         # succeeded; see _refuse_a_second_backend() for why those are the
@@ -1346,6 +1363,22 @@ class Context(CObject):
         self._backend_configured = False
         _capi.libei.log_set_handler(self, _log_handler)
         _capi.libei.log_set_priority(self, _LogPriority.DEBUG)
+
+    def close(self) -> None:
+        """End the connection now, the same as :meth:`~libei.ei.Context.release`.
+
+        Everything obtained from this context is released with it. Safe to
+        call twice.
+        """
+        self.release()
+
+    def __enter__(self: _ContextT) -> _ContextT:
+        """Return the context; leaving the ``with`` block closes it."""
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        """Close on the way out, exception or not."""
+        self.close()
 
     def set_name(self: _ContextT, name: str) -> _ContextT:
         """Set the client name announced to the server. Call before connecting."""
@@ -1392,7 +1425,7 @@ class Context(CObject):
             # adopt(), not wrap(): ei_get_event() transfers ownership of
             # the returned reference to the caller, and the unref in
             # release() below is the one that balances it.
-            event = Event.adopt(pointer)
+            event = Event.adopt(pointer, owner=self)
             assert event is not None
             # try/finally, not a bare call after yield: breaking out of a
             # `for event in ctx.events:` loop (or an exception propagating
@@ -1430,9 +1463,9 @@ class Context(CObject):
     def set_fd(self: _ContextT, fd: IO[bytes] | int) -> _ContextT:
         """Use an already-connected socket as the transport.
 
-        libei takes ownership of a raw int fd and closes it itself --
-        whether setup succeeds or fails; a file object is duplicated
-        first, so the caller's own object stays valid.
+        A raw int fd is handed over, and closed for you whether setup
+        succeeds or fails; a file object is duplicated first, so the
+        caller's own object stays valid.
 
         Once per context, counting :meth:`set_socket` and counting failed
         attempts: a second call raises ``RuntimeError`` here rather than
@@ -1440,12 +1473,11 @@ class Context(CObject):
         process. The refused fd is untouched and stays the caller's.
         """
         self._refuse_a_second_backend()
-        # ei_setup_backend_fd() takes ownership of the fd and will close it
-        # itself -- on its failure path too: the fd goes straight into a
-        # source whose destroy closes it, and failing drops that source
-        # (libei-fd.c -> ei_set_socket() -> source_unref(), read on 1.6.0).
-        # So no close here on error, which would double-close a possibly
-        # reused number. A raw int is assumed to already be one the caller
+        # ei_setup_backend_fd() takes ownership of the fd only by succeeding:
+        # the source holding it closes it on destroy only once it has been
+        # added to the event loop, and every failure comes before that
+        # (util-sources.c, the same from 1.0.0 to 1.6.0; measured as one
+        # leaked fd per failed call). A raw int is assumed to already be one the caller
         # is handing off (matching what eis.Eis.add_client()/oeffis.eis_fd
         # return); a file object still thinks it owns its own fd and would
         # close it again later -- possibly a *different*, since-reused fd
@@ -1457,6 +1489,8 @@ class Context(CObject):
         self._backend_configured = True
         err = _capi.libei.setup_backend_fd(self, raw_fd)
         if err < 0:
+            if -err != errno.EBADF:
+                os.close(raw_fd)
             raise Error(os.strerror(-err), -err)
         return self
 
@@ -1536,7 +1570,7 @@ class Context(CObject):
 
         Call :meth:`Ping.send` to start it; the reply is a PONG event.
         """
-        ping = Ping.adopt(_capi.libei.new_ping(self))
+        ping = Ping.adopt(_capi.libei.new_ping(self), owner=self)
         if ping is None:
             raise Error("ei_new_ping() returned NULL")
         return ping

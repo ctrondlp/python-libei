@@ -1,0 +1,4 @@
+include tests/conftest.py
+include CHANGELOG.md CONTRIBUTING.md
+include scripts/pre-commit-test.sh
+recursive-include docs *.md

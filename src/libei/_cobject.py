@@ -9,10 +9,31 @@ from typing import Any, ClassVar, TypeVar
 T = TypeVar("T", bound="CObject")
 
 
+def _drop_references(references: tuple[tuple[Any, int], ...]) -> None:
+    """Drop each ``(unref function, pointer)`` in turn: an object, then its parents."""
+    for unref, pointer in references:
+        unref(pointer)
+
+
+UINT32 = (0, 0xFFFFFFFF)
+INT32 = (-0x80000000, 0x7FFFFFFF)
+UINT64 = (0, 0xFFFFFFFFFFFFFFFF)
+# libei's own bound, KEY_MAX + 1: a server disconnects a client sending more.
+KEY = (0, 0x2FF)
+
+
+def in_range(what: str, value: int, bounds: tuple[int, int]) -> int:
+    """``value``, or ``ValueError`` where the C type would silently wrap it."""
+    low, high = bounds
+    if not low <= value <= high:
+        raise ValueError(f"{what} must be between {low} and {high}, not {value!r}")
+    return value
+
+
 class CObject:
     """Base class for a Python wrapper around a refcounted C pointer.
 
-    Subclasses pick up three things:
+    Subclasses pick up four things:
 
     * ``_as_parameter_``, which ctypes consults automatically, so a
       wrapper instance can be passed straight to any bound C function
@@ -25,6 +46,13 @@ class CObject:
       cache is shared by a class and all its subclasses, so one pointer
       has one wrapper no matter which class in the hierarchy wraps it --
       see :meth:`__init_subclass__` for why that matters.
+
+    * A hold on everything it hangs from. libei's objects point at their
+      parent -- a region at its device, a device at its seat, a seat at its
+      client or context -- without owning a reference to it, so one that
+      outlives its parent reads freed memory. Passing ``owner`` to
+      :meth:`wrap` or :meth:`adopt` takes a C reference on each parent, all
+      dropped after the object's own.
 
     Subclasses that define ``__init__`` must accept and forward the
     keyword-only ``_adopt`` flag, or :meth:`wrap`/:meth:`adopt` will fail
@@ -59,6 +87,15 @@ class CObject:
     # garbage address from a real `struct ei *`. Blocking it here turns
     # that from a process-killing segfault into a catchable TypeError.
     _wrappable: ClassVar[bool] = True
+    # How a *parent* is kept, where that is not _ref_func. A root context is
+    # only ever built owning its one reference, so _ref_func has to stay None
+    # there or building it would take a second.
+    _keep_func: ClassVar[staticmethod[[int], Any] | None] = None
+    # What an object of this class hangs from, None where that is the context,
+    # and the C getter for it. Without a getter the parent is the ``owner`` it
+    # was reached through. A callable, since the parent is often defined later.
+    _parent_type: ClassVar[staticmethod[[], type[CObject]] | None] = None
+    _parent_getter: ClassVar[staticmethod[[int], int] | None] = None
     _instances: ClassVar[weakref.WeakValueDictionary[int, CObject]]
     # Reentrant: _get_or_create holds this while running __init__, which
     # registers the new object under the same lock, and which for some
@@ -98,11 +135,22 @@ class CObject:
             cls._instances = weakref.WeakValueDictionary()
             cls._instances_lock = threading.RLock()
 
-    def __init__(self, pointer: int, *, _adopt: bool = False) -> None:
+    def __init__(
+        self, pointer: int, *, _adopt: bool = False, _owner: CObject | None = None
+    ) -> None:
         """Take a reference on a non-NULL pointer and cache this wrapper for it."""
         if not pointer:
             raise ValueError(f"{type(self).__name__} cannot wrap a NULL pointer")
         self._pointer = pointer
+        # The context itself rather than whichever object this was reached
+        # through, so a region does not keep the event it was read from.
+        self._root: CObject | None = None
+        # What came from this object, where it is a context. Weak: it is only
+        # here so that releasing the context can release them first.
+        self._descendants: weakref.WeakSet[CObject] = weakref.WeakSet()
+        self._descendants_lock = threading.Lock()
+        if _owner is not None:
+            self._root = _owner._root or _owner
         # Kept even after release() zeroes _pointer, so __hash__ stays
         # stable for the object's whole lifetime -- a hash that changes
         # would silently lose the object from any set or dict holding it.
@@ -111,7 +159,15 @@ class CObject:
         if self._ref_func is not None and not _adopt:
             self._ref_func(pointer)
         if self._unref_func is not None:
-            self._finalizer = weakref.finalize(self, self._unref_func, pointer)
+            # C references to the parents, not the wrappers of them: two
+            # wrappers collected in one cycle are finalized in no particular
+            # order, and a finalizer holding the context's wrapper would keep
+            # a context that stores its own device alive for good.
+            self._finalizer = weakref.finalize(
+                self,
+                _drop_references,
+                ((self._unref_func, pointer), *self._keep_parents(_owner)),
+            )
         # Self-register, so a wrapper built by direct construction (as the
         # create_for_*() constructors do) is still found by a later
         # wrap()/adopt(). Without this, an unref-only class -- one with an
@@ -120,10 +176,46 @@ class CObject:
         # extra reference, and the C object would be unref'd twice.
         with type(self)._instances_lock:
             type(self)._instances[pointer] = self
+        if self._root is not None:
+            with self._root._descendants_lock:
+                self._root._descendants.add(self)
+
+    def _keep_parents(self, owner: CObject | None) -> list[tuple[Any, int]]:
+        """Take a C reference on every parent; what undoes each, nearest first."""
+        if owner is None or self._root is None:
+            return []
+        kept: list[tuple[Any, int]] = []
+
+        def keep(parent: type[CObject], pointer: int) -> None:
+            take = parent._ref_func or parent._keep_func
+            if take is not None and parent._unref_func is not None:
+                take(pointer)
+                kept.append((parent._unref_func, pointer))
+
+        child, pointer = type(self), self._pointer
+        while child._parent_type is not None:
+            parent = child._parent_type()
+            if child._parent_getter is not None:
+                pointer = child._parent_getter(pointer)
+            elif isinstance(owner, parent):
+                pointer = owner._pointer
+            else:
+                break
+            keep(parent, pointer)
+            child = parent
+        keep(type(self._root), self._root._pointer)
+        return kept
 
     @property
     def _as_parameter_(self) -> int:
         """The raw pointer ctypes passes to C -- an error once it is released."""
+        root = self._root  # read once: release() in another thread clears it
+        if root is not None and root._pointer == 0:
+            raise RuntimeError(
+                f"the {type(root).__name__} this {type(self).__name__} "
+                "came from has already been released; nothing obtained from it "
+                "can be used any more"
+            )
         if self._pointer == 0:
             raise RuntimeError(
                 f"{type(self).__name__} has already been released; "
@@ -145,6 +237,10 @@ class CObject:
         indefinitely if the unref is left to the GC; the ``events``
         generators in :mod:`libei.ei` and :mod:`libei.eis` call this after
         each event for that reason.
+
+        Releasing a context releases everything obtained from it, which is
+        what ends the connection: each of those objects keeps the C context
+        alive, so the connection would otherwise outlast this call.
         """
         # Invalidate and evict under one lock hold. Zeroing _pointer first
         # and locking afterwards leaves a window where a concurrent
@@ -157,11 +253,23 @@ class CObject:
             self._pointer = 0
             if type(self)._instances.get(pointer) is self:
                 type(self)._instances.pop(pointer, None)
+        # A released event is often still held, by the loop variable that read
+        # it, and must not keep the connection open. Where it is the context
+        # that was released, it stays, for `_as_parameter_` to name.
+        root = self._root
+        if root is not None and root._pointer != 0:
+            self._root = None
+        with self._descendants_lock:
+            descendants = list(self._descendants)
+        for descendant in descendants:
+            descendant.release()
         if self._finalizer is not None:
             self._finalizer()
 
     @classmethod
-    def _get_or_create(cls: type[T], pointer: int | None, *, adopt: bool) -> T | None:
+    def _get_or_create(
+        cls: type[T], pointer: int | None, *, adopt: bool, owner: CObject | None
+    ) -> T | None:
         """The wrapper already caching this pointer, or a new one; None for NULL."""
         if not pointer:
             return None
@@ -198,15 +306,20 @@ class CObject:
                     )
                 return existing
             # __init__ self-registers, so no insert is needed here.
-            return cls(pointer, _adopt=adopt)
+            if owner is None:
+                return cls(pointer, _adopt=adopt)
+            return cls(pointer, _adopt=adopt, _owner=owner)
 
     @classmethod
-    def wrap(cls: type[T], pointer: int | None) -> T | None:
+    def wrap(
+        cls: type[T], pointer: int | None, *, owner: CObject | None = None
+    ) -> T | None:
         """Return the cached wrapper for a *borrowed* pointer, or a new one.
 
         Use this for getters (e.g. ``event.device``), which hand back a
         reference the callee still owns -- an extra ref is taken to keep
-        the C object alive for as long as this Python wrapper is.
+        the C object alive for as long as this Python wrapper is. ``owner``
+        is the object it was reached through, whose context is kept too.
 
         Returns ``None`` for a NULL pointer, matching the C API's own
         "may return NULL" contract instead of raising.
@@ -217,10 +330,12 @@ class CObject:
         freshly-created by their own ``create_for_*()``, never as a
         sub-object, so there is no valid pointer to pass here.
         """
-        return cls._get_or_create(pointer, adopt=False)
+        return cls._get_or_create(pointer, adopt=False, owner=owner)
 
     @classmethod
-    def adopt(cls: type[T], pointer: int | None) -> T | None:
+    def adopt(
+        cls: type[T], pointer: int | None, *, owner: CObject | None = None
+    ) -> T | None:
         """Return the cached wrapper for an *owned* pointer, or a new one.
 
         Use this for constructor-style functions (e.g.
@@ -233,7 +348,7 @@ class CObject:
         Raises ``TypeError`` immediately, without touching the pointer, if
         ``cls`` has ``_wrappable = False`` -- see :meth:`wrap`.
         """
-        return cls._get_or_create(pointer, adopt=True)
+        return cls._get_or_create(pointer, adopt=True, owner=owner)
 
     def __eq__(self, other: object) -> bool:
         """Equal when the types match and the wrapped pointers are the same."""

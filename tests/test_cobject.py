@@ -484,3 +484,133 @@ def test_context_and_eis_are_not_wrappable() -> None:
             cls.wrap(0x1234)
         with pytest.raises(TypeError, match="cannot be constructed from a raw pointer"):
             cls.adopt(0x1234)
+
+
+def _family() -> tuple[type[CObject], type[CObject], type[CObject], list[str]]:
+    """A context, a seat and a device, and the C calls made on them by name."""
+    calls: list[str] = []
+
+    class Root(CObject):
+        _wrappable = False
+        _unref_func = staticmethod(lambda p: calls.append("root unref"))
+        _keep_func = staticmethod(lambda p: calls.append("root ref"))
+
+    class Seat(CObject):
+        _ref_func = staticmethod(lambda p: calls.append("seat ref"))
+        _unref_func = staticmethod(lambda p: calls.append("seat unref"))
+
+    class Device(CObject):
+        _ref_func = staticmethod(lambda p: calls.append("device ref"))
+        _unref_func = staticmethod(lambda p: calls.append("device unref"))
+        _parent_type = staticmethod(lambda: Seat)
+        _parent_getter = staticmethod(lambda p: 0x5EA7)
+
+    return Root, Seat, Device, calls
+
+
+def test_an_object_keeps_its_parents_and_drops_them_after_itself() -> None:
+    # libei's parent pointers hold no reference, so a device unref'd after its
+    # seat or context is a use after free.
+    Root, _Seat, Device, calls = _family()
+    root = Root(0x1)
+    device = Device.wrap(0xDE1, owner=root)
+    assert calls == ["device ref", "seat ref", "root ref"]
+    calls.clear()
+    del root, device
+    gc.collect()
+    # The last root unref is the context's own, once nothing hangs from it.
+    assert calls == ["device unref", "seat unref", "root unref", "root unref"]
+
+
+def test_a_region_keeps_the_device_it_was_reached_through() -> None:
+    Root, _Seat, Device, calls = _family()
+
+    class Region(CObject):
+        _ref_func = staticmethod(lambda p: calls.append("region ref"))
+        _unref_func = staticmethod(lambda p: calls.append("region unref"))
+        _parent_type = staticmethod(lambda: Device)
+
+    root = Root(0x1)
+    device = Device.wrap(0xDE1, owner=root)
+    region = Region.wrap(0x4E6, owner=device)
+    assert region is not None
+    calls.clear()
+    region.release()
+    assert calls == ["region unref", "device unref", "seat unref", "root unref"]
+
+
+def test_releasing_a_context_releases_what_came_from_it_first() -> None:
+    Root, _Seat, Device, calls = _family()
+    root = Root(0x1)
+    device = Device.wrap(0xDE1, owner=root)
+    assert device is not None
+    calls.clear()
+    root.release()
+    assert calls == ["device unref", "seat unref", "root unref", "root unref"]
+    with pytest.raises(RuntimeError, match="the Root this Device came from"):
+        _ = device._as_parameter_
+
+
+def test_a_released_object_no_longer_keeps_its_context() -> None:
+    Root, _Seat, Device, calls = _family()
+    root = Root(0x1)
+    device = Device.wrap(0xDE1, owner=root)
+    assert device is not None
+    device.release()
+    gone = weakref.ref(root)
+    calls.clear()
+    del root
+    gc.collect()
+    assert gone() is None
+    assert calls == ["root unref"]
+    with pytest.raises(RuntimeError, match="Device has already been released"):
+        _ = device._as_parameter_
+
+
+def test_a_context_that_stores_its_own_device_is_still_collected() -> None:
+    Root, _Seat, Device, calls = _family()
+    root = Root(0x1)
+    root.device = Device.wrap(0xDE1, owner=root)  # type: ignore[attr-defined]
+    gone = weakref.ref(root)
+    del root
+    gc.collect()
+    assert gone() is None
+    assert calls.count("root unref") == 2
+
+
+@pytest.mark.parametrize("module", ["ei", "eis"])
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("button", (-1, True)),
+        ("button", (1 << 32, True)),
+        ("keyboard_key", (-1, True)),
+        ("keyboard_key", (0x300, True)),
+        ("text_keysym", (1 << 32, True)),
+        ("scroll_discrete", (1 << 31, 0)),
+        ("scroll_discrete", (0, -(1 << 31) - 1)),
+        ("start_emulating", (-1,)),
+        ("frame", (1 << 64,)),
+    ],
+)
+def test_an_integer_the_c_type_would_wrap_is_refused(
+    module: str, method: str, args: tuple[object, ...]
+) -> None:
+    # ctypes truncates without a word, so button 2**32 + 272 was a left click.
+    import importlib
+
+    device_type = importlib.import_module(f"libei.{module}").Device
+    # Refused before the C call, so no live device is needed.
+    device = object.__new__(device_type)
+    with pytest.raises(ValueError, match="must be between"):
+        getattr(device_type, method)(device, *args)
+
+
+@pytest.mark.parametrize("position", range(4))
+def test_an_xkb_modifier_mask_out_of_range_is_refused(position: int) -> None:
+    from libei import eis
+
+    masks = [0, 0, 0, 0]
+    masks[position] = 1 << 32
+    with pytest.raises(ValueError, match="must be between"):
+        object.__new__(eis.Device).keyboard_xkb_modifiers(*masks)

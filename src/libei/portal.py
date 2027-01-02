@@ -78,6 +78,7 @@ import os
 import time
 import uuid
 import weakref
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from .oeffis import DeviceType
@@ -151,6 +152,14 @@ class PersistMode(enum.IntEnum):
 
 class PortalError(Exception):
     """Base class for this module's failures."""
+
+    restore_token: str | None = None
+    """The token the portal issued before the failure, or ``None``.
+
+    Set where the user had already approved and only ``ConnectToEIS`` failed.
+    Save it as you would a session's: portals may use a token once, so the
+    one you passed in may no longer work.
+    """
 
 
 class PortalVersionError(PortalError):
@@ -354,6 +363,30 @@ def _msec_until(deadline: float) -> int:
     deadline that has already passed.
     """
     return max(0, int((deadline - time.monotonic()) * 1000))
+
+
+def _main_loop(GLib: Any, context: Any) -> Any:
+    """A loop on ``context``, or on the global one where that is None."""
+    return GLib.MainLoop() if context is None else GLib.MainLoop.new(context, False)
+
+
+def _call_after(
+    GLib: Any, context: Any, msec: int, callback: Callable[[], bool]
+) -> Callable[[], Any]:
+    """Call ``callback`` once from ``context``; returns what cancels it.
+
+    ``GLib.timeout_add`` only ever uses the global context, and a D-Bus signal
+    arrives in the subscribing thread's default one. A caller that has pushed
+    its own got a wait running in the first for a reply delivered to the
+    second, which is a timeout every time.
+    """
+    if context is None:
+        source_id = GLib.timeout_add(msec, callback)
+        return lambda: GLib.source_remove(source_id)
+    source = GLib.timeout_source_new(msec)
+    source.set_callback(lambda *_: callback())
+    source.attach(context)
+    return source.destroy
 
 
 def _call_sync(
@@ -623,7 +656,8 @@ def _request(
     options["handle_token"] = GLib.Variant("s", token)
     expected_path = f"/org/freedesktop/portal/desktop/request/{escaped_sender}/{token}"
 
-    loop = GLib.MainLoop()
+    context = GLib.MainContext.get_thread_default()
+    loop = _main_loop(GLib, context)
     result: dict[str, Any] = {}
     malformed: dict[str, Any] = {}
     subscriptions: list[Any] = []
@@ -755,7 +789,9 @@ def _request(
         # synchronous reply counts: it too has already quit a loop that
         # was not running yet.
         if not _settled():
-            timeout_source = GLib.timeout_add(_msec_until(deadline), on_timeout)
+            cancel_timeout = _call_after(
+                GLib, context, _msec_until(deadline), on_timeout
+            )
             try:
                 loop.run()
             finally:
@@ -773,7 +809,7 @@ def _request(
                 # return, which removes the source yet leaves `timed_out`
                 # False.
                 if not timeout_fired:
-                    GLib.source_remove(timeout_source)
+                    cancel_timeout()
     finally:
         _release_request(
             connection,
@@ -935,23 +971,64 @@ def _portal_version(reply: Any, interface: str) -> int:
     return version
 
 
-def _remote_desktop_version(
-    connection: Any, Gio: Any, GLib: Any, busname: str, timeout: float
+def _read_portal_version(
+    connection: Any, Gio: Any, GLib: Any, busname: str, interface: str, timeout: float
 ) -> int:
-    """Read the RemoteDesktop portal's ``version`` property."""
-    reply = _call_sync(
-        connection,
-        Gio,
-        GLib,
-        busname,
-        _OBJECT_PATH,
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        GLib.Variant("(ss)", (_REMOTE_DESKTOP, "version")),
-        None,
-        int(timeout * 1000),
-    )
-    return _portal_version(reply, _REMOTE_DESKTOP)
+    """Read ``interface``'s ``version`` property.
+
+    The first call of any negotiation, so the one that fails where the desktop
+    has no such portal. The D-Bus error for that names a missing interface or
+    property and nothing a caller could act on.
+    """
+    try:
+        reply = _call_sync(
+            connection,
+            Gio,
+            GLib,
+            busname,
+            _OBJECT_PATH,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            GLib.Variant("(ss)", (interface, "version")),
+            None,
+            int(timeout * 1000),
+        )
+    except PortalTimeoutError:
+        raise
+    except PortalError as exc:
+        raise PortalError(
+            f"{interface} did not answer: {exc.__cause__}. It needs "
+            f"xdg-desktop-portal and a backend for this desktop that offers "
+            f"that interface, which not every desktop has"
+        ) from exc
+    return _portal_version(reply, interface)
+
+
+def _connect_to_eis(
+    connection: Any,
+    Gio: Any,
+    GLib: Any,
+    busname: str,
+    interface: str,
+    session_handle: str,
+    timeout: float,
+    restore_token: str | None,
+) -> int:
+    """The EIS fd of an approved session; a failure carries ``restore_token``."""
+    try:
+        return _call_for_fd(
+            connection,
+            Gio,
+            GLib,
+            busname,
+            interface,
+            "ConnectToEIS",
+            session_handle,
+            timeout,
+        )
+    except PortalError as exc:
+        exc.restore_token = restore_token
+        raise
 
 
 class RemoteDesktopSession:
@@ -982,6 +1059,7 @@ class RemoteDesktopSession:
         restore_token: str | None,
         session_handle: str | None = None,
         busname: str = _BUS_NAME,
+        devices: DeviceType | None = None,
     ) -> None:
         """Hold a negotiated session's handle, connection and EIS fd.
 
@@ -1001,6 +1079,9 @@ class RemoteDesktopSession:
         # session dies before anyone reads it, so close() must in that case.
         self._eis_fd_claimed = False
         self._closed = False
+        self.devices = devices
+        """The device types the user granted, which may be fewer than were
+        asked for, or ``None`` where the portal did not say."""
         self.restore_token = restore_token
         """The token to pass as ``restore_token=`` on the next call to
         avoid re-prompting, or ``None`` if the portal issued none -- either
@@ -1181,7 +1262,9 @@ class RemoteDesktopSession:
             except _glib_error(GLib) as exc:
                 raise PortalError(f"cannot reach the session bus: {exc}") from exc
 
-        version = _remote_desktop_version(connection, Gio, GLib, busname, timeout)
+        version = _read_portal_version(
+            connection, Gio, GLib, busname, _REMOTE_DESKTOP, timeout
+        )
         if version < _MIN_REMOTE_DESKTOP_VERSION:
             raise PortalVersionError(
                 f"RemoteDesktop version {version} is too old for "
@@ -1253,6 +1336,10 @@ class RemoteDesktopSession:
                 restore_token=restore_token,
                 timeout=timeout,
             )
+        except PortalTimeoutError:
+            # Nothing is waited for here: see _abandon_session.
+            _abandon_session(connection, Gio, busname, session_handle)
+            raise
         except BaseException:
             # BaseException, not Exception: `Start` blocks on a user
             # answering a consent dialog, so Ctrl-C during that wait is a
@@ -1322,46 +1409,36 @@ class RemoteDesktopSession:
             )
         new_restore_token = _restore_token_from(results, "Start")
 
-        eis_fd = _call_for_fd(
+        eis_fd = _connect_to_eis(
             connection,
             Gio,
             GLib,
             busname,
             _REMOTE_DESKTOP,
-            "ConnectToEIS",
             session_handle,
             timeout,
+            new_restore_token,
         )
+        granted = _granted(results, "devices")
         return cls(
             connection,
             eis_fd,
             new_restore_token,
             session_handle,
             busname,
+            None if granted is None else DeviceType(granted),
         )
 
 
-def _input_capture_version(
-    connection: Any, Gio: Any, GLib: Any, busname: str, timeout: float
-) -> int:
-    """Read the InputCapture portal's ``version`` property."""
-    reply = _call_sync(
-        connection,
-        Gio,
-        GLib,
-        busname,
-        _OBJECT_PATH,
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        GLib.Variant("(ss)", (_INPUT_CAPTURE, "version")),
-        None,
-        int(timeout * 1000),
-    )
-    return _portal_version(reply, _INPUT_CAPTURE)
-
-
 def _granted_capabilities(results: dict[str, Any]) -> int | None:
-    """The ``capabilities`` a portal response carried, or ``None``.
+    """The ``capabilities`` an InputCapture response carried. See `_granted`."""
+    return _granted(results, "capabilities")
+
+
+def _granted(results: dict[str, Any], field: str) -> int | None:
+    """The device types a portal response says it granted, or ``None``.
+
+    RemoteDesktop's ``Start`` carries them in ``devices``.
 
     The InputCapture portal answers with the device types the session may
     actually capture, which is not necessarily what was requested: a
@@ -1376,7 +1453,7 @@ def _granted_capabilities(results: dict[str, Any]) -> int | None:
     reading silence as a refusal would withhold a capability from a portal
     that simply never mentioned it.
     """
-    value = results.get("capabilities")
+    value = results.get(field)
     if value is None:
         return None
     try:
@@ -1683,7 +1760,7 @@ def _wait_for_signal(
     unpacked on faith -- see that class for why the alternative was not an
     exception but a hang.
     """
-    loop = GLib.MainLoop()
+    loop = _main_loop(GLib, session._context)
     timed_out = False
     # This wait's own copy of what is unread, because two waits can be in
     # flight at once -- one inside a callback the other is dispatching -- and
@@ -1717,9 +1794,11 @@ def _wait_for_signal(
     session._waiting.append(arrived)
     try:
         if not _settled():
-            timeout_source = None
+            cancel_timeout = None
             if timeout is not None:
-                timeout_source = GLib.timeout_add(int(timeout * 1000), on_timeout)
+                cancel_timeout = _call_after(
+                    GLib, session._context, int(timeout * 1000), on_timeout
+                )
             try:
                 # Again when what stopped it was forgotten by a callback in
                 # the same turn; see InputCaptureSession._forget_activations.
@@ -1731,8 +1810,8 @@ def _wait_for_signal(
                 # remove it -- and removing it again trips a real GLib
                 # warning ("Source ID N was not found when attempting to
                 # remove it"), confirmed live.
-                if timeout_source is not None and not timed_out:
-                    GLib.source_remove(timeout_source)
+                if cancel_timeout is not None and not timed_out:
+                    cancel_timeout()
     finally:
         session._listeners.remove(on_change)
         # By identity: another wait's copy can be equal to this one.
@@ -1852,6 +1931,10 @@ class InputCaptureSession:
         # that ended between two waits is otherwise unknowable to the second
         # one, which then blocks forever on its default timeout=None.
         self._session_closed = False
+        # Where the subscriptions deliver, so where a wait has to run: the
+        # context the caller had pushed, or None for the global one. Set by
+        # `_subscribe`.
+        self._context: Any = None
         # The newest Activated and the newest Deactivated, in the order they
         # arrived, each held as its arrival-time verdict ("take" or
         # "malformed", judged once in `on_capture`) with its payload, until
@@ -1947,9 +2030,9 @@ class InputCaptureSession:
         takes its sessions with it and says nothing.
 
         ``signal_subscribe`` invokes callbacks in the thread-default main
-        context of the subscribing thread -- the global default here, since
-        this module never pushes one -- and every wait's ``GLib.MainLoop()``
-        iterates that same context. So a signal that arrives while no loop
+        context of the subscribing thread -- the global default unless the
+        caller pushed another -- and every wait iterates that same context,
+        kept in ``_context``. So a signal that arrives while no loop
         runs is *dispatched* on the next wait's first iteration, where the
         listener that wait registered ends it.
 
@@ -1962,7 +2045,8 @@ class InputCaptureSession:
         gio_modules = _gio()
         if gio_modules is None:  # pragma: no cover - unreachable once negotiated
             return
-        Gio, _GLib = gio_modules
+        Gio, GLib = gio_modules
+        self._context = GLib.MainContext.get_thread_default()
         weak_self = weakref.ref(self)
         session_handle = self.session_handle
 
@@ -2092,11 +2176,28 @@ class InputCaptureSession:
         if self._closed:  # by a callback, while the call was in flight
             return
         # The new one first, so that the bus never sees the match rule go.
-        subscription = self._connection.signal_subscribe(*self._activated_match)
+        subscription = self._resubscribe()
         self._connection.signal_unsubscribe(self._activated_subscription)
         self._subscriptions.remove(self._activated_subscription)
         self._subscriptions.append(subscription)
         self._activated_subscription = subscription
+
+    def _resubscribe(self) -> Any:
+        """Subscribe to ``Activated`` again, in the context the waits run in.
+
+        The caller may have pushed or popped one since negotiating.
+        """
+        gio_modules = _gio()
+        assert gio_modules is not None  # or there would be no session
+        _, GLib = gio_modules
+        if GLib.MainContext.get_thread_default() == self._context:
+            return self._connection.signal_subscribe(*self._activated_match)
+        context = self._context or GLib.MainContext.default()
+        context.push_thread_default()
+        try:
+            return self._connection.signal_subscribe(*self._activated_match)
+        finally:
+            context.pop_thread_default()
 
     def _notify(self) -> None:
         """Tell every wait in flight that something changed."""
@@ -2559,7 +2660,9 @@ class InputCaptureSession:
             except _glib_error(GLib) as exc:
                 raise PortalError(f"cannot reach the session bus: {exc}") from exc
 
-        version = _input_capture_version(connection, Gio, GLib, busname, timeout)
+        version = _read_portal_version(
+            connection, Gio, GLib, busname, _INPUT_CAPTURE, timeout
+        )
         # A version below 2 is not a portal to give up on -- it is a portal
         # that speaks the older half of the same interface. Only
         # `CreateSession2` and `Start` are version 2 additions; `GetZones`,
@@ -2680,16 +2783,20 @@ class InputCaptureSession:
                 # the same way -- see `_granted_capabilities`.
                 granted = _granted_capabilities(start_results)
 
-            eis_fd = _call_for_fd(
+            eis_fd = _connect_to_eis(
                 connection,
                 Gio,
                 GLib,
                 busname,
                 _INPUT_CAPTURE,
-                "ConnectToEIS",
                 session_handle,
                 timeout,
+                new_restore_token,
             )
+        except PortalTimeoutError:
+            # Nothing is waited for here: see _abandon_session.
+            _abandon_session(connection, Gio, busname, session_handle)
+            raise
         except BaseException:
             # BaseException, not Exception: Start blocks on a user
             # answering a consent dialog, so Ctrl-C during that wait is a
