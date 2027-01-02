@@ -557,6 +557,31 @@ def test_persist_mode_and_restore_token_round_trip() -> None:
     assert session.restore_token == "tok-next"
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        portal.PortalError("refused"),
+        portal.PortalTimeoutError("ConnectToEIS", 1.0),
+    ],
+)
+def test_a_token_issued_before_connect_to_eis_failed_is_not_lost(
+    failure: portal.PortalError, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: Any) -> None:
+        raise failure
+
+    monkeypatch.setattr(portal, "_call_for_fd", fail)
+    connection = FakeInputCaptureConnection(
+        responses={"Start": (0, {"capabilities": 3, "restore_token": "new"})}
+    )
+    with install_fake_gi(connection):
+        with pytest.raises(type(failure)) as excinfo:
+            portal.InputCaptureSession.negotiate(
+                connection=connection, persist_mode=portal.PersistMode.UNTIL_REVOKED
+            )
+    assert excinfo.value.restore_token == "new"
+
+
 def test_restore_token_without_persist_mode_is_refused() -> None:
     with pytest.raises(ValueError, match="persist_mode"):
         portal.InputCaptureSession.negotiate(

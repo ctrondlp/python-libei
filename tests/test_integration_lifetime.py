@@ -10,6 +10,7 @@ with a real event and a real C call.
 
 from __future__ import annotations
 
+import gc
 import os
 import select
 import socket
@@ -57,6 +58,38 @@ def test_a_released_event_raises_runtime_error_from_a_real_call() -> None:
     for read in (event_type, pointer_event):
         with pytest.raises(RuntimeError, match="already been released"):
             read(kept[0])
+
+
+def test_an_event_left_over_from_the_loop_does_not_hold_the_connection() -> None:
+    server = eis.Eis.create_for_fd()
+    sender = ei.Sender.create_for_fd(server.add_client())
+    last = None
+    seen: list[int] = []
+
+    def serve() -> None:
+        if select.select([server.fd], [], [], 0.05)[0]:
+            server.dispatch()
+        for event in server.events:
+            seen.append(event.event_type)
+            if event.event_type is eis.EventType.CLIENT_CONNECT:
+                event.client.connect()
+
+    for _ in range(40):
+        serve()
+        if select.select([sender.fd], [], [], 0.05)[0]:
+            sender.dispatch()
+        for event in sender.events:
+            last = event
+        if last is not None:
+            break
+    assert last is not None
+    del sender, event
+    gc.collect()
+    for _ in range(40):
+        serve()
+        if eis.EventType.CLIENT_DISCONNECT in seen:
+            break
+    assert eis.EventType.CLIENT_DISCONNECT in seen
 
 
 @requires_a_safe_pre_handshake_teardown

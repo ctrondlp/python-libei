@@ -69,7 +69,7 @@ mechanism ended up shaped the way they did.
   embedded as a dependency in other tools calls for a higher coverage bar
   than a prototyping aid does.
 
-- **Deliberately partial C-API coverage.** 250 of the 302 functions the
+- **Deliberately partial C-API coverage.** 252 of the 302 functions the
   three libraries export (1.6.0) are bound here -- snegg's own coverage
   hasn't been counted, so this is a statement about this project, not a
   comparison. What is left out is redundant under a Python wrapper:

@@ -39,8 +39,8 @@ explaining what breaks without it.
 
 ## What is bound, and what is deliberately not
 
-The ctypes layer binds 250 of the 302 functions the three libraries export as
-of 1.6.0 (libei 109/132, libeis 131/158, liboeffis 10/12). What is left out is
+The ctypes layer binds 252 of the 302 functions the three libraries export as
+of 1.6.0 (libei 110/132, libeis 132/158, liboeffis 10/12). What is left out is
 deliberate:
 
 - `*_get_user_data()` / `*_set_user_data()` — the Python wrapper object is

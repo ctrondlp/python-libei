@@ -551,6 +551,22 @@ def test_releasing_a_context_releases_what_came_from_it_first() -> None:
         _ = device._as_parameter_
 
 
+def test_a_released_object_no_longer_keeps_its_context() -> None:
+    Root, _Seat, Device, calls = _family()
+    root = Root(0x1)
+    device = Device.wrap(0xDE1, owner=root)
+    assert device is not None
+    device.release()
+    gone = weakref.ref(root)
+    calls.clear()
+    del root
+    gc.collect()
+    assert gone() is None
+    assert calls == ["root unref"]
+    with pytest.raises(RuntimeError, match="Device has already been released"):
+        _ = device._as_parameter_
+
+
 def test_a_context_that_stores_its_own_device_is_still_collected() -> None:
     Root, _Seat, Device, calls = _family()
     root = Root(0x1)

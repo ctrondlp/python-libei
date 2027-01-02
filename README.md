@@ -128,7 +128,7 @@ Beyond sending input, the wrapper also covers ping/pong round trips
 `Seat.request_device()`. On the server side, `libei.eis` mirrors all of it and
 adds `Eis.set_flag()` (with the `Flag` values it takes), `Client.pid`, and
 `Device.configure()` with the `ConfigureRegion` descriptions it accepts.
-Underneath, the ctypes layer binds 250
+Underneath, the ctypes layer binds 252
 of the 302 functions the three libraries export as of 1.6.0; what is left out,
 and why, is in
 [docs/developers/architecture.md](https://github.com/ctrondlp/python-libei/blob/main/docs/developers/architecture.md#what-is-bound-and-what-is-deliberately-not).

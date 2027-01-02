@@ -209,9 +209,10 @@ class CObject:
     @property
     def _as_parameter_(self) -> int:
         """The raw pointer ctypes passes to C -- an error once it is released."""
-        if self._root is not None and self._root._pointer == 0:
+        root = self._root  # read once: release() in another thread clears it
+        if root is not None and root._pointer == 0:
             raise RuntimeError(
-                f"the {type(self._root).__name__} this {type(self).__name__} "
+                f"the {type(root).__name__} this {type(self).__name__} "
                 "came from has already been released; nothing obtained from it "
                 "can be used any more"
             )
@@ -252,6 +253,12 @@ class CObject:
             self._pointer = 0
             if type(self)._instances.get(pointer) is self:
                 type(self)._instances.pop(pointer, None)
+        # A released event is often still held, by the loop variable that read
+        # it, and must not keep the connection open. Where it is the context
+        # that was released, it stays, for `_as_parameter_` to name.
+        root = self._root
+        if root is not None and root._pointer != 0:
+            self._root = None
         with self._descendants_lock:
             descendants = list(self._descendants)
         for descendant in descendants:

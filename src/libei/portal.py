@@ -1004,6 +1004,33 @@ def _read_portal_version(
     return _portal_version(reply, interface)
 
 
+def _connect_to_eis(
+    connection: Any,
+    Gio: Any,
+    GLib: Any,
+    busname: str,
+    interface: str,
+    session_handle: str,
+    timeout: float,
+    restore_token: str | None,
+) -> int:
+    """The EIS fd of an approved session; a failure carries ``restore_token``."""
+    try:
+        return _call_for_fd(
+            connection,
+            Gio,
+            GLib,
+            busname,
+            interface,
+            "ConnectToEIS",
+            session_handle,
+            timeout,
+        )
+    except PortalError as exc:
+        exc.restore_token = restore_token
+        raise
+
+
 class RemoteDesktopSession:
     """A negotiated ``org.freedesktop.portal.RemoteDesktop`` session.
 
@@ -1382,20 +1409,16 @@ class RemoteDesktopSession:
             )
         new_restore_token = _restore_token_from(results, "Start")
 
-        try:
-            eis_fd = _call_for_fd(
-                connection,
-                Gio,
-                GLib,
-                busname,
-                _REMOTE_DESKTOP,
-                "ConnectToEIS",
-                session_handle,
-                timeout,
-            )
-        except PortalError as exc:
-            exc.restore_token = new_restore_token
-            raise
+        eis_fd = _connect_to_eis(
+            connection,
+            Gio,
+            GLib,
+            busname,
+            _REMOTE_DESKTOP,
+            session_handle,
+            timeout,
+            new_restore_token,
+        )
         granted = _granted(results, "devices")
         return cls(
             connection,
@@ -2760,15 +2783,15 @@ class InputCaptureSession:
                 # the same way -- see `_granted_capabilities`.
                 granted = _granted_capabilities(start_results)
 
-            eis_fd = _call_for_fd(
+            eis_fd = _connect_to_eis(
                 connection,
                 Gio,
                 GLib,
                 busname,
                 _INPUT_CAPTURE,
-                "ConnectToEIS",
                 session_handle,
                 timeout,
+                new_restore_token,
             )
         except PortalTimeoutError:
             # Nothing is waited for here: see _abandon_session.
